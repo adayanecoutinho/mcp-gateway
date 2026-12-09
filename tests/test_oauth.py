@@ -826,3 +826,39 @@ def test_admin_commands_on_a_wrong_path_change_nothing(tmp_path, capsys, backend
     assert run_auth_command(argv, {"GATEWAY_TOKEN_PEPPER": "p" * 40}) == 1
     assert "nothing was changed" in capsys.readouterr().err
     assert not missing.exists() and not missing.parent.exists()
+
+
+def test_auth_db_from_round_one_is_migrated(tmp_path):
+    """R2-1: a database created before authorization_codes.family_id gains the column on start."""
+    path = tmp_path / "auth.db"
+    store = AuthStore(path)
+    with closing(sqlite3.connect(path)) as conn:  # rebuild the table as the first version created it
+        conn.executescript(
+            "DROP TABLE authorization_codes;"
+            "CREATE TABLE authorization_codes (code_digest TEXT PRIMARY KEY, client_id TEXT NOT NULL,"
+            " scopes TEXT NOT NULL, expires_at INTEGER NOT NULL, code_challenge TEXT NOT NULL,"
+            " redirect_uri TEXT NOT NULL, redirect_uri_provided_explicitly INTEGER NOT NULL, resource TEXT,"
+            " subject TEXT, consumed INTEGER NOT NULL DEFAULT 0);"
+            "INSERT INTO authorization_codes VALUES ('old-code', 'c', '[]', 9999999999, 'x', 'r', 1, NULL, '1', 0);")
+    del store
+    store = AuthStore(path)
+    assert store.consume_auth_code("old-code", "family-1") is True
+    with closing(sqlite3.connect(path)) as conn:
+        assert conn.execute("SELECT family_id FROM authorization_codes").fetchone()[0] == "family-1"
+    AuthStore(path)  # a second start does not try to add the column again
+
+
+@pytest.mark.parametrize("argv", [
+    ["--config", "x.toml", "--private-no", "--private-cl", "claude"],
+    ["--config", "x.toml", "--insecure-dev", "--dev-client", "claude"],
+])
+def test_flags_are_not_abbreviated(argv, capsys):
+    """R2-2: an abbreviation would start a mode the deploy check does not recognize."""
+    with pytest.raises(SystemExit):
+        parse_args(argv)
+
+
+def test_auth_subcommand_flags_are_not_abbreviated(tmp_path, capsys):
+    with pytest.raises(SystemExit):
+        run_auth_command(["revoke-all", "--auth", str(tmp_path / "auth.db")], {})
+    assert not (tmp_path / "auth.db").exists()

@@ -14,13 +14,14 @@ Stages:
   public        Default, step 6. The public gateway is the only routed service.
 
 Rules in both stages:
-  - no service uses `network_mode: host`;
+  - no service uses `network_mode` host, service:<name> or container:<name>;
   - only the public gateway (default name mcp-gateway) may have proxy labels
     (traefik.*, caddy.*, caddy_N.*, coolify.proxy*) or join a proxy network
     (default names: proxy, coolify);
   - the public gateway runs in OAuth mode (--public-url, --auth-db), mounts
     /data/auth (compose input), publishes no port and never runs a no-OAuth mode;
-  - every service that runs --private-no-auth, whatever its name, publishes ports
+  - every service that runs --private-no-auth (also inside a shell string), whatever
+    its name, publishes ports
     on 127.0.0.1 only, has GATEWAY_PRIVATE_TOKEN and no OAuth secret in its
     environment;
   - no service runs --insecure-dev-no-auth (local development only);
@@ -35,6 +36,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import shlex
 import sys
 from pathlib import Path
 
@@ -43,6 +45,12 @@ DEFAULT_PUBLIC = "mcp-gateway"
 DEFAULT_PROXY_NETWORKS = ("proxy", "coolify")
 PRIVATE_FLAG = "--private-no-auth"
 DEV_FLAG = "--insecure-dev-no-auth"
+# Prefixes, so a shell string (`sh -c '... --private-no-auth'`) or an abbreviation
+# from an older image still counts. The gateway itself refuses abbreviations.
+PRIVATE_MARK = "--private-no"
+DEV_MARK = "--insecure-dev"
+# network_mode values that share another namespace: the host's, or another container's.
+SHARED_NETWORK_MODES = re.compile(r"^(host|service:.+|container:.+)$")
 PRIVATE_TOKEN_ENV = "GATEWAY_PRIVATE_TOKEN"
 OAUTH_SECRET_ENV = ("GITHUB_CLIENT_SECRET", "GATEWAY_TOKEN_PEPPER")
 STAGES = ("private-only", "public")
@@ -51,7 +59,12 @@ STAGES = ("private-only", "public")
 def _words(raw) -> list[str]:
     if not raw:
         return []
-    return raw.split() if isinstance(raw, str) else [str(part) for part in raw]
+    if isinstance(raw, str):
+        try:
+            return shlex.split(raw)
+        except ValueError:
+            return raw.split()
+    return [str(part) for part in raw]
 
 
 def _command(service: dict) -> list[str]:
@@ -125,10 +138,12 @@ def check(compose: dict, stage: str = "public", *, public_name: str = DEFAULT_PU
     for name, service in services.items():
         service = service or {}
         command = _command(service)
-        private = PRIVATE_FLAG in command
-        if str(service.get("network_mode") or "") == "host":
-            errors.append(f"{name} must not use network_mode host: it binds the server's public interfaces")
-        if DEV_FLAG in command:
+        text = " ".join(command)
+        private = PRIVATE_MARK in text
+        network_mode = str(service.get("network_mode") or "")
+        if SHARED_NETWORK_MODES.match(network_mode):
+            errors.append(f"{name} must not use network_mode {network_mode}: it shares another network namespace")
+        if DEV_MARK in text:
             errors.append(f"{name} must not run {DEV_FLAG} (local development only)")
         if name == public_name:
             continue
@@ -158,7 +173,7 @@ def check(compose: dict, stage: str = "public", *, public_name: str = DEFAULT_PU
     for flag in ("--public-url", "--auth-db"):
         if flag not in command:
             errors.append(f"{public_name} must run in OAuth mode ({flag})")
-    if PRIVATE_FLAG in command:
+    if PRIVATE_MARK in " ".join(command):
         errors.append(f"{public_name} must not run {PRIVATE_FLAG}")
     if check_mounts and "/data/auth" not in _mount_targets(public):
         errors.append(f"{public_name} must mount a persistent volume at /data/auth")
@@ -212,7 +227,7 @@ def _load(path: str) -> dict | list:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="check_deploy", description=__doc__.splitlines()[0])
+    parser = argparse.ArgumentParser(prog="check_deploy", description=__doc__.splitlines()[0], allow_abbrev=False)
     parser.add_argument("source", nargs="?", default="docker-compose.example.yml",
                         help="compose file, compose config JSON, or docker inspect JSON with --inspect")
     parser.add_argument("--stage", choices=STAGES, default="public")

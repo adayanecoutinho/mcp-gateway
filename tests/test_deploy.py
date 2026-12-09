@@ -67,6 +67,16 @@ def test_proxy_labels_on_another_service_fail(compose, service):
     # Review A1: layouts the first version of the check let through.
     (lambda s: s["mcp-gateway-private"].update(network_mode="host"), "network_mode host"),
     (lambda s: s["treino-mcp-http"].update(network_mode="host"), "network_mode host"),
+    # Review round 2 (R2-2).
+    (lambda s: s["mcp-gateway-private"].update(network_mode="service:mcp-gateway"), "network_mode service:"),
+    (lambda s: s["treino-mcp-http"].update(network_mode="container:proxy-1"), "network_mode container:"),
+    (lambda s: s["mcp-gateway-private"].update(
+        command="sh -c 'mcp-gateway --config /etc/g.toml --private-no-auth --private-client claude'",
+        ports=["18080:8080"]), "on 127.0.0.1 only"),
+    (lambda s: s["mcp-gateway-private"].update(command=["--private-no", "--private-cl", "claude"],
+                                               ports=["18080:8080"]), "on 127.0.0.1 only"),
+    (lambda s: s["mcp-gateway"].update(command="mcp-gateway --public-url x --auth-db y --private-no-auth"),
+     "must not run --private-no-auth"),
     (lambda s: s["mcp-gateway-private"].update(ports=[{"target": 8080}]), "on 127.0.0.1 only"),
     (lambda s: s["mcp-gateway-private"].update(ports=[{"target": 8080, "published": "18080"}]), "on 127.0.0.1 only"),
     (lambda s: s["mcp-gateway-private"].update(ports=["8080"]), "on 127.0.0.1 only"),
@@ -154,6 +164,17 @@ def test_docker_inspect_catches_host_networking(tmp_path):
     assert any("network_mode host" in e for e in errors), errors
 
 
+def test_bridge_and_named_network_modes_pass(compose):
+    compose["services"]["treino-mcp-http"]["network_mode"] = "bridge"
+    assert check_deploy.check(compose) == []
+
+
+def test_command_as_shell_string_keeps_the_public_gateway_rules(compose):
+    gateway = compose["services"]["mcp-gateway"]
+    gateway["command"] = " ".join(gateway["command"])
+    assert check_deploy.check(compose) == []
+
+
 def test_reads_compose_config_json_without_yaml(compose, tmp_path, capsys):
     path = tmp_path / "config.json"
     path.write_text(json.dumps(compose), "utf-8")
@@ -183,7 +204,9 @@ def test_example_compose_hardens_the_gateway_containers(compose):
         assert "no-new-privileges:true" in service["security_opt"]
     private = compose["services"]["mcp-gateway-private"]
     assert private["profiles"] == ["private"] and private["restart"] == "no"
-    assert "--forwarded-allow-ips" in compose["services"]["mcp-gateway"]["command"]
+    command = compose["services"]["mcp-gateway"]["command"]
+    # R2-3: the proxy subnet comes from the server, never a guessed default.
+    assert command[command.index("--forwarded-allow-ips") + 1] == "${PROXY_SUBNET:?}"
 
 
 def test_example_compose_holds_no_secret_value(compose):

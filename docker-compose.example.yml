@@ -24,10 +24,12 @@ services:
       - https://gateway.example.invalid
       - --auth-db
       - /data/auth/auth.db
-      # The proxy network's subnet: client IPs for the rate limit come from
+      # The proxy network's real subnet, from `docker network inspect proxy`
+      # (no default: Docker numbers networks in creation order, so a guess can
+      # name mcp-internal instead). Client IPs for the rate limit come from
       # X-Forwarded-For only when the peer is in it.
       - --forwarded-allow-ips
-      - 172.18.0.0/16
+      - ${PROXY_SUBNET:?}
     environment:
       GITHUB_CLIENT_ID: ${GITHUB_CLIENT_ID:?}
       GITHUB_CLIENT_SECRET: ${GITHUB_CLIENT_SECRET:?}

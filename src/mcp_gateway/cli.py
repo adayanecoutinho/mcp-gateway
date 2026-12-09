@@ -74,7 +74,9 @@ def is_loopback(host: str) -> bool:
 
 
 def parse_args(argv: list[str] | None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(prog="mcp-gateway", description=__doc__.splitlines()[0])
+    # No abbreviations: `--private-no` must not start the private mode, because the
+    # deploy check looks for the full flag name.
+    parser = argparse.ArgumentParser(prog="mcp-gateway", description=__doc__.splitlines()[0], allow_abbrev=False)
     parser.add_argument("--config", required=True, help="path to the gateway TOML file")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8080)

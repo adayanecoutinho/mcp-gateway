@@ -47,6 +47,7 @@ Build the image from this repository: `docker build -t mcp-gateway:<version> .`.
 - `auth.db` holds client secret digests and token digests, never a token or secret in plaintext. Keyed by `GATEWAY_TOKEN_PEPPER`.
 - Back it up with the other volumes and test a restore once. Losing it only signs every client out; no data is lost.
 - Kill switch: `mcp-gateway auth revoke-all --auth-db /data/auth/auth.db`, deleting `auth.db`, or rotating `GATEWAY_TOKEN_PEPPER` signs every client out at once. `revoke-all` prints how many live tokens it revoked; on a path with no database it fails and changes nothing, so a typo cannot pass for success.
+- A database created by an earlier version is migrated in place on start (additive columns only).
 - `auth.db` is created with mode 600. Expired logins, codes and tokens are deleted on each new authorization.
 
 ## 5. Environment (Infra)
@@ -60,6 +61,7 @@ Names only. Values go into the server environment (Coolify secrets), never into 
 | `ALLOWED_GITHUB_USER_ID` | `mcp-gateway` | the one numeric GitHub user id allowed to sign in |
 | `GATEWAY_TOKEN_PEPPER` | `mcp-gateway`; also in the shell that runs `mcp-gateway auth create-client` | at least 32 random characters, own to the gateway; never the knowledge-base backend's pepper |
 | `GATEWAY_PRIVATE_TOKEN` | `mcp-gateway-private` only | the static bearer of the private listener: at least 32 random characters; the tunnel client sends `Authorization: Bearer <it>` |
+| `PROXY_SUBNET` | `mcp-gateway` (compose interpolation into `--forwarded-allow-ips`) | the `proxy` network's subnet, from `docker network inspect proxy` (section 6); not a secret |
 | `GATEWAY_KEY_TRAINING` | both gateway services | assertion key for the training backend: base64url of at least 32 random bytes |
 | `TREINO_GATEWAY_HMAC_KEY` | `treino-mcp-http` | the same value as `GATEWAY_KEY_TRAINING` |
 | `TREINO_MCP_HTTP_HOST`, `TREINO_MCP_HTTP_PORT`, `TREINO_MCP_ALLOWED_HOSTS` | `treino-mcp-http` | `0.0.0.0`, `8000`, `treino-mcp-http:8000` |
@@ -72,7 +74,7 @@ The gateway refuses to start when an OAuth setting is missing or malformed, and 
 - `proxy`: the reverse proxy's network. Only `mcp-gateway` joins it.
 - No backend publishes a port. `mcp-gateway` publishes none either: the proxy reaches it on `proxy`.
 - No service uses `network_mode: host`.
-- `--forwarded-allow-ips` on `mcp-gateway` is the `proxy` network's subnet (`docker network inspect proxy`), so `X-Forwarded-For` is trusted only from the proxy. Without it the header is ignored.
+- `--forwarded-allow-ips` on `mcp-gateway` must be the **real** subnet of the `proxy` network, read on the server with `docker network inspect proxy --format '{{range .IPAM.Config}}{{.Subnet}}{{end}}'`. The compose example takes it from `PROXY_SUBNET` and has no default on purpose: Docker numbers networks in creation order, so a guessed value such as `172.18.0.0/16` may be `mcp-internal`'s, which would let the backends forge client addresses, or nobody's, which would make every anonymous request share one bucket again. `X-Forwarded-For` is trusted only from that subnet; without the flag the header is ignored.
 
 ## 7. Step 5: private test through the SSH tunnel (Infra)
 

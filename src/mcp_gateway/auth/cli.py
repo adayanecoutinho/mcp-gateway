@@ -19,7 +19,9 @@ from .store import AuthStore
 
 
 def parse_auth_args(argv: list[str]) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(prog="mcp-gateway auth", description="manage the gateway authorization server")
+    # No abbreviations: a flag is read only under its full name.
+    parser = argparse.ArgumentParser(prog="mcp-gateway auth", description="manage the gateway authorization server",
+                                     allow_abbrev=False)
     sub = parser.add_subparsers(dest="auth_command", required=True)
 
     create = sub.add_parser("create-client", help="register a confidential client for Claude; shows its secret once")
@@ -36,6 +38,8 @@ def parse_auth_args(argv: list[str]) -> argparse.Namespace:
 
     revoke = sub.add_parser("revoke-all", help="sign out every client: revoke all tokens, codes and pending logins")
     revoke.add_argument("--auth-db", type=Path, required=True)
+    for subcommand in sub.choices.values():
+        subcommand.allow_abbrev = False
     return parser.parse_args(argv)
 
 

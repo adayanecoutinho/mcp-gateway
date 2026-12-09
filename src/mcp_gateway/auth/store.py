@@ -165,6 +165,13 @@ def _connect(path: Path) -> sqlite3.Connection:
     return conn
 
 
+def _migrate(conn: sqlite3.Connection) -> None:
+    """Bring a database created by an earlier version up to SCHEMA. Additive only."""
+    columns = {row["name"] for row in conn.execute("PRAGMA table_info(authorization_codes)")}
+    if "family_id" not in columns:
+        conn.execute("ALTER TABLE authorization_codes ADD COLUMN family_id TEXT")
+
+
 class AuthStore:
     """`create=False` (the operator commands) refuses a missing database instead of creating one."""
 
@@ -178,6 +185,7 @@ class AuthStore:
             os.chmod(self.path, 0o600)  # the volume directory is 700; the file is 600 outside Docker too
         with closing(_connect(self.path)) as conn:
             conn.executescript(SCHEMA)
+            _migrate(conn)
             conn.commit()
 
     def _run(self, fn):
