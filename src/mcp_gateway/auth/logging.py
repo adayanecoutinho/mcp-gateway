@@ -20,6 +20,8 @@ REFRESH_REUSE_REVOKED = "auth.refresh.reuse_revoked"
 CLIENT_UNKNOWN = "auth.client.unknown"
 TOKEN_REVOKED = "auth.token.revoked"
 CODE_REUSE_REVOKED = "auth.code.reuse_revoked"
+AUTHORIZE_DENIED = "auth.authorize.denied"
+AUTHORIZE_SCOPE_NARROWED = "auth.authorize.scope_narrowed"
 
 _FORMATTER_MARK = "_mcp_gateway_auth_events"
 

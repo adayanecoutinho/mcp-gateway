@@ -110,6 +110,7 @@ mcp-gateway auth create-client --config /etc/mcp-gateway/gateway.toml \
 - `--client` names the `[clients.<name>]` profile whose scopes and tool allowlist apply. `--max-scopes` can narrow the scopes further.
 - The redirect URI is fixed to `https://claude.ai/api/mcp/auth_callback`.
 - Claude may authenticate at `/token` with `client_secret_post` or `client_secret_basic`; its documentation does not say which, so the gateway accepts both. `offline_access` is not advertised, on purpose: the gateway always issues a refresh token, and if the scope were in `scopes_supported`, Claude would request it and `/authorize` would refuse it with `invalid_scope`, because it is in no client's maximum.
+- A request for scopes the gateway knows, but wider than the client's maximum, is narrowed to that maximum, so the consent page and the issued token carry only the granted scopes.
 - In claude.ai on the web, add a custom connector with the URL `https://<gateway host>/mcp` and, in the advanced settings, the client id and secret. Then use it from the phone app.
 - Change the maximum later with `mcp-gateway auth set-scopes --config ... --auth-db ... --client-id <id> --max-scopes training:read`. It applies to tokens already issued.
 

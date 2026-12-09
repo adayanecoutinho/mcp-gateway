@@ -18,8 +18,8 @@ from mcp.server.auth.provider import (
     RefreshToken,
     TokenError,
 )
-from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
-from pydantic import AnyUrl
+from mcp.shared.auth import InvalidRedirectUriError, InvalidScopeError, OAuthClientInformationFull, OAuthToken
+from pydantic import AnyUrl, PrivateAttr
 
 from . import logging as authlog
 from .config import AuthConfig
@@ -41,6 +41,44 @@ from .store import (
 CODE_TTL = AUTH_CODE_TTL_SECONDS
 
 
+class GatewayClientInformation(OAuthClientInformationFull):
+    """Client record the SDK checks before ``GatewayOAuthProvider.authorize``.
+
+    mcp 2.3.0 ``AuthorizationHandler.handle`` calls ``validate_scope`` and, on
+    ``InvalidScopeError``, redirects with ``invalid_scope`` without reaching the
+    provider. RFC 6749 §3.3 allows issuing a narrower scope than requested.
+    """
+
+    _known_scopes: frozenset[str] = PrivateAttr(default_factory=frozenset)
+    # The handler calls validate_redirect_uri again while building the error response.
+    _redirect_refusal_logged: bool = PrivateAttr(default=False)
+
+    def validate_scope(self, requested_scope: str | None) -> list[str] | None:
+        if requested_scope is None:
+            return None
+        requested = requested_scope.split(" ")
+        if any(scope not in self._known_scopes for scope in requested):
+            authlog.event(authlog.AUTHORIZE_DENIED, "invalid_scope")
+            raise InvalidScopeError("invalid scope")
+        allowed = set() if self.scope is None else set(self.scope.split(" "))
+        granted = [scope for scope in requested if scope in allowed]
+        if not granted:
+            authlog.event(authlog.AUTHORIZE_DENIED, "invalid_scope")
+            raise InvalidScopeError("invalid scope")
+        if len(granted) != len(requested):
+            authlog.event(authlog.AUTHORIZE_SCOPE_NARROWED, "ok")
+        return granted
+
+    def validate_redirect_uri(self, redirect_uri: AnyUrl | None) -> AnyUrl:
+        try:
+            return super().validate_redirect_uri(redirect_uri)
+        except InvalidRedirectUriError:
+            if not self._redirect_refusal_logged:
+                self._redirect_refusal_logged = True
+                authlog.event(authlog.AUTHORIZE_DENIED, "invalid_request")
+            raise
+
+
 class GatewayOAuthProvider:
     """Authorization server for the gateway. GitHub is used only after authorize() redirects."""
 
@@ -58,7 +96,7 @@ class GatewayOAuthProvider:
         if row is None:
             authlog.event(authlog.CLIENT_UNKNOWN, "denied")
             return None
-        return OAuthClientInformationFull(
+        info = GatewayClientInformation(
             client_id=row.client_id,
             client_secret=row.secret_digest,
             redirect_uris=[AnyUrl(uri) for uri in row.redirect_uris],
@@ -66,6 +104,8 @@ class GatewayOAuthProvider:
             grant_types=["authorization_code", "refresh_token"],
             scope=" ".join(row.max_scopes),
         )
+        info._known_scopes = frozenset(self.scopes.all)
+        return info
 
     async def get_client(self, client_id: str) -> OAuthClientInformationFull | None:
         return self._client_info(client_id)
@@ -78,11 +118,13 @@ class GatewayOAuthProvider:
         self.store.purge_expired()
         resource = str(self.config.resource_server_url)
         if params.resource and params.resource.rstrip("/") != resource:
+            authlog.event(authlog.AUTHORIZE_DENIED, "invalid_target")
             raise AuthorizeError(error="invalid_target", error_description="invalid resource")
-        # The SDK already refused scopes beyond the client maximum. Without a scope
-        # parameter, the consent page offers the client maximum, all unticked.
+        # validate_scope already narrowed a known request to the client maximum.
+        # Without a scope parameter, the consent page offers the client maximum, all unticked.
         scopes = list(params.scopes or (client.scope or "").split())
         if any(not self.scopes.is_known(s) for s in scopes):
+            authlog.event(authlog.AUTHORIZE_DENIED, "invalid_scope")
             raise AuthorizeError(error="invalid_scope", error_description="unknown scope")
         pending_id = new_id()
         github_state = new_id(24)
