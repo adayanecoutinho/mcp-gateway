@@ -1,0 +1,43 @@
+# Example gateway configuration. Every value is fictional.
+# Secrets never go here: each backend names the environment variable that
+# holds its assertion key (ADR 005).
+
+[gateway]
+# Size limit of the composed server instructions (ADR 004).
+instructions_limit = 8000
+
+[backends.training]
+# Internal address of the backend. Here: the fictional backend in examples/.
+url = "http://127.0.0.1:8101/mcp"
+# Public names default to "<prefix>_<name>", without repeating the prefix.
+prefix = "training"
+# Environment variable with this backend's HMAC key (base64url of at least 32 bytes).
+key_env = "GATEWAY_KEY_TRAINING"
+# Scope vocabulary of this backend (ADR 002) and the scope every tool needs.
+scopes = ["training:read", "training:write"]
+tool_scope = "training:read"
+timeout_seconds = 60
+# Backend tools the gateway exposes at all. Anything else is never offered.
+tools = [
+  "session_summary",
+  "exercise_progression",
+  "training_constraints",
+  "cycle_state",
+  "weekly_cardio",
+]
+prompts = ["weekly_review"]
+
+# Optional explicit public names, when the default does not fit.
+[backends.training.public_names]
+# weekly_cardio = "training_cardio_weekly"
+
+# A pre-registered client: its maximum scopes and its allowlist of public names.
+[clients.local-dev]
+scopes = ["training:read"]
+tools = [
+  "training_session_summary",
+  "training_exercise_progression",
+  "training_constraints",
+  "training_cycle_state",
+]
+prompts = ["training_weekly_review"]
