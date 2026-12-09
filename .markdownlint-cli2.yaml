@@ -1,0 +1,9 @@
+# Permissive: catch broken structure, not style.
+config:
+  default: true
+  MD013: false # line length: prose is not wrapped
+  MD033: false # inline HTML
+  MD041: false # first line heading: the PR template starts with a section
+  MD060: false # table column style
+ignores:
+  - ".github/pull_request_template.md"
