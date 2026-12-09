@@ -3,7 +3,7 @@
 It stands in for the training MCP server behind the gateway. Every value
 here is invented. Run it with:
 
-    EXAMPLE_BACKEND_KEY=<32+ bytes> python examples/fictional_backend/server.py --port 8101
+    EXAMPLE_BACKEND_KEY=<base64url of 32+ bytes> python examples/fictional_backend/server.py --port 8101
 
 It serves Streamable HTTP, stateless with JSON responses, and refuses to
 start without its assertion key. Every request must carry a valid
@@ -21,7 +21,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from identity import IdentityError, ReplayCache, call_name, verify  # noqa: E402
+from identity import IdentityError, ReplayCache, call_name, decode_key, verify  # noqa: E402
 from mcp.server.mcpserver import MCPServer  # noqa: E402
 from mcp.server.transport_security import TransportSecuritySettings  # noqa: E402
 
@@ -30,7 +30,7 @@ REQUIRED_SCOPE = "training:read"
 KEY_ENV = "EXAMPLE_BACKEND_KEY"
 PREVIOUS_KEY_ENV = "EXAMPLE_BACKEND_KEY_PREVIOUS"
 MIN_KEY_BYTES = 32
-MAX_BODY = 1024 * 1024
+MAX_BODY = 4 * 1024 * 1024
 
 INSTRUCTIONS = (
     "Fictional training data. Before planning a session, call training_constraints first. "
@@ -116,7 +116,8 @@ class AssertionMiddleware:
         try:
             verify(headers.get("x-gateway-assertion"), self.keys, audience=AUDIENCE, method=method,
                    name=call_name(method, rpc.get("params")), required_scope=REQUIRED_SCOPE,
-                   replay=self.replay)
+                   replay=self.replay, header_method=headers.get("mcp-method"),
+                   header_name=headers.get("mcp-name"))
         except IdentityError as exc:
             # Fixed code and request id only: no method name, argument or assertion.
             log.warning("refused %s request_id=%s", exc.code, request_id)
@@ -146,11 +147,15 @@ async def _refuse(send, status: int, code: str) -> None:
 def load_keys() -> list[bytes]:
     keys = []
     for env in (KEY_ENV, PREVIOUS_KEY_ENV):
-        value = os.environ.get(env, "").encode("utf-8")
+        value = os.environ.get(env, "")
         if value:
-            if len(value) < MIN_KEY_BYTES:
-                raise SystemExit(f"fictional backend: {env} must hold at least {MIN_KEY_BYTES} bytes")
-            keys.append(value)
+            try:
+                key = decode_key(value)
+            except ValueError:
+                key = b""
+            if len(key) < MIN_KEY_BYTES:
+                raise SystemExit(f"fictional backend: {env} must hold base64url of at least {MIN_KEY_BYTES} bytes")
+            keys.append(key)
     if not keys:
         raise SystemExit(f"fictional backend: refusing to start without {KEY_ENV}")
     return keys

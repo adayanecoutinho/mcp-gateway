@@ -11,7 +11,7 @@ instructions_limit = 8000
 url = "http://127.0.0.1:8101/mcp"
 # Public names default to "<prefix>_<name>", without repeating the prefix.
 prefix = "training"
-# Environment variable with this backend's HMAC key (at least 32 bytes).
+# Environment variable with this backend's HMAC key (base64url of at least 32 bytes).
 key_env = "GATEWAY_KEY_TRAINING"
 # Scope vocabulary of this backend (ADR 002) and the scope every tool needs.
 scopes = ["training:read", "training:write"]

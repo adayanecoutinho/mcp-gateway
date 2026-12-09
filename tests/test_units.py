@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import base64
-import json
 import tomllib
 
 import mcp_types as types
@@ -85,13 +84,20 @@ def test_client_rules(client, message):
         parse_config(base_config(**client))
 
 
-def test_keys_must_have_32_bytes():
+@pytest.mark.parametrize("value", ["", "short", "k" * 32, "not base64url!" * 4, "a+b/" * 12])
+def test_keys_must_be_base64url_of_32_bytes(value):
+    # "k" * 32 is 32 characters but decodes to 24 bytes, so it is refused.
     config = parse_config(base_config())
-    with pytest.raises(ConfigError, match="at least 32 bytes"):
-        load_backend_keys(config, {"GATEWAY_KEY_TRAINING": "short"})
-    with pytest.raises(ConfigError):
-        load_backend_keys(config, {})
-    assert load_backend_keys(config, {"GATEWAY_KEY_TRAINING": "k" * 32})["training"] == b"k" * 32
+    with pytest.raises(ConfigError, match="base64url of at least 32 bytes"):
+        load_backend_keys(config, {"GATEWAY_KEY_TRAINING": value})
+
+
+def test_key_is_decoded_with_or_without_padding():
+    config = parse_config(base_config())
+    raw = bytes(range(32))
+    encoded = base64.urlsafe_b64encode(raw).decode()
+    for value in (encoded, encoded.rstrip("=")):
+        assert load_backend_keys(config, {"GATEWAY_KEY_TRAINING": value})["training"] == raw
 
 
 # --- assertion (ADR 005) -------------------------------------------------------
@@ -117,13 +123,48 @@ def test_gateway_assertion_verifies_in_backend():
     assert claims["exp"] - claims["iat"] == 60
 
 
-def test_assertion_format_is_compact_json_without_padding():
-    header = signed(new_key().encode())
+# Test vector of the training backend's ADR 0012 (fictional key). The gateway
+# must produce exactly these bytes, so both sides are proven to agree.
+VECTOR_KEY_ENV = "ZmljdGlvbmFsLXRlc3Qta2V5LWZvci1hZHItMDAxMiE"  # gitleaks:allow (fictional, public vector)
+VECTOR_PAYLOAD = (b'{"v":1,"iss":"mcp-gateway","aud":"training","sub":"example-client",'
+                  b'"scopes":["training:read"],"iat":1800000000,"exp":1800000060,'
+                  b'"jti":"example-jti-1","method":"tools/list"}')
+VECTOR_SIGNATURE = "1YjTd0AF3zyWehFI2dcxdNXW41XfWIgkSkWEv6HRcH0"
+
+
+def test_assertion_matches_training_adr_0012_test_vector():
+    key = assertion.decode_key(VECTOR_KEY_ENV)
+    assert key == b"fictional-test-key-for-adr-0012!"
+    header = assertion.sign(key, audience="training", subject="example-client", scopes=["training:read"],
+                            method="tools/list", now=1_800_000_000, jti="example-jti-1")
     payload, signature = header.split(".")
+    assert base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)) == VECTOR_PAYLOAD
+    assert signature == VECTOR_SIGNATURE
     assert "=" not in header
-    raw = base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4))
-    assert raw == json.dumps(json.loads(raw), separators=(",", ":"), sort_keys=True).encode()
-    assert len(base64.urlsafe_b64decode(signature + "=" * (-len(signature) % 4))) == 32
+    claims = check(header, [key], method="tools/list", name=None, now=1_800_000_010)
+    assert claims["sub"] == "example-client"
+
+
+def test_backend_key_config_loads_the_vector_key():
+    config = parse_config(base_config())
+    keys = load_backend_keys(config, {"GATEWAY_KEY_TRAINING": VECTOR_KEY_ENV})
+    assert keys["training"] == b"fictional-test-key-for-adr-0012!"
+
+
+def test_header_method_and_name_must_match_body():
+    key = new_key().encode()
+    with pytest.raises(IdentityError, match="identity.wrong_call"):
+        check(signed(key), [key], header_method="tools/list")
+    with pytest.raises(IdentityError, match="identity.wrong_call"):
+        check(signed(key), [key], header_name="weekly_cardio")
+    assert check(signed(key), [key], header_method="tools/call", header_name="session_summary")
+
+
+def test_each_signature_has_a_fresh_jti():
+    key = new_key().encode()
+    replay = ReplayCache()
+    check(signed(key), [key], replay=replay)
+    check(signed(key), [key], replay=replay)  # a new attempt is a new assertion, not a replay
 
 
 @pytest.mark.parametrize("case, code, status", [

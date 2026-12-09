@@ -40,7 +40,7 @@ Requirements: Python 3.12+ and [uv](https://docs.astral.sh/uv/).
 
 ```sh
 uv sync
-# One fictional key, shared by the gateway and the fictional backend (at least 32 bytes).
+# One fictional key, shared by the gateway and the fictional backend (base64url of at least 32 random bytes).
 export GATEWAY_KEY_TRAINING="$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"
 
 # Terminal 1: the fictional backend from examples/, which checks every assertion.

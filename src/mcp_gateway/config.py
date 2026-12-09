@@ -11,6 +11,7 @@ import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .assertion import decode_key
 from .naming import default_public_name, find_collisions, validate_public_name
 
 DEFAULT_INSTRUCTIONS_LIMIT = 8000
@@ -199,18 +200,21 @@ def load_config(path: str | Path) -> GatewayConfig:
 def load_backend_keys(config: GatewayConfig, environ: dict[str, str] | None = None) -> dict[str, bytes]:
     """Read one assertion key per backend from the environment (ADR 005).
 
-    The key is the UTF-8 bytes of the variable's value and must be at least
-    32 bytes long. The value is never printed.
+    The value is base64url (padding optional) of at least 32 random bytes,
+    the same rule as the training backend (its ADR 0012). The value is never
+    printed.
     """
     env = os.environ if environ is None else environ
     keys: dict[str, bytes] = {}
     for backend in config.backends.values():
-        value = env.get(backend.key_env, "")
-        key = value.encode("utf-8")
+        try:
+            key = decode_key(env.get(backend.key_env, ""))
+        except ValueError:
+            key = b""
         if len(key) < MIN_KEY_BYTES:
             raise ConfigError(
                 f"backend '{backend.name}': environment variable {backend.key_env} must hold "
-                f"at least {MIN_KEY_BYTES} bytes"
+                f"base64url of at least {MIN_KEY_BYTES} bytes"
             )
         keys[backend.name] = key
     return keys

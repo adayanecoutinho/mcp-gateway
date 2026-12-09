@@ -18,6 +18,7 @@ MAX_LIFETIME = 60
 MAX_SKEW = 30
 ISSUER = "mcp-gateway"
 NAMED_METHODS = {"tools/call": "name", "prompts/get": "name", "resources/read": "uri"}
+_ALPHABET = set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")
 
 
 class IdentityError(Exception):
@@ -45,6 +46,14 @@ def _b64decode(part: str) -> bytes:
     return base64.urlsafe_b64decode(part + "=" * (-len(part) % 4))
 
 
+def decode_key(value: str) -> bytes:
+    """A key is base64url (padding optional) of at least 32 random bytes."""
+    body = value.strip().rstrip("=")
+    if not body or any(c not in _ALPHABET for c in body):
+        raise ValueError("key is not base64url")
+    return base64.urlsafe_b64decode(body + "=" * (-len(body) % 4))
+
+
 def call_name(method: str, params: object) -> str | None:
     field = NAMED_METHODS.get(method)
     if field is None or not isinstance(params, dict):
@@ -54,7 +63,13 @@ def call_name(method: str, params: object) -> str | None:
 
 
 def verify(header: str | None, keys: list[bytes], *, audience: str, method: str, name: str | None,
-           required_scope: str, replay: ReplayCache, now: int | None = None) -> dict:
+           required_scope: str, replay: ReplayCache, now: int | None = None,
+           header_method: str | None = None, header_name: str | None = None) -> dict:
+    """Check order and codes as in the training backend's ADR 0012.
+
+    `method`/`name` come from the JSON-RPC body; `header_method`/`header_name`
+    from `Mcp-Method`/`Mcp-Name` when the request carries them.
+    """
     if not header:
         raise IdentityError(401, "identity.missing")
     try:
@@ -74,11 +89,15 @@ def verify(header: str | None, keys: list[bytes], *, audience: str, method: str,
         raise IdentityError(401, "identity.wrong_audience")
     current = int(time.time()) if now is None else now
     iat, exp = claims.get("iat"), claims.get("exp")
-    if not isinstance(iat, int) or not isinstance(exp, int) or not 0 < exp - iat <= MAX_LIFETIME:
+    if type(iat) is not int or type(exp) is not int or not 0 < exp - iat <= MAX_LIFETIME:
         raise IdentityError(401, "identity.expired")
     if current > exp + MAX_SKEW or iat > current + MAX_SKEW:
         raise IdentityError(401, "identity.expired")
     if claims.get("method") != method or claims.get("name") != name:
+        raise IdentityError(401, "identity.wrong_call")
+    if header_method is not None and header_method != method:
+        raise IdentityError(401, "identity.wrong_call")
+    if header_name is not None and header_name != name:
         raise IdentityError(401, "identity.wrong_call")
     jti = claims.get("jti")
     if not isinstance(jti, str) or not replay.check_and_add(jti, exp, current):
