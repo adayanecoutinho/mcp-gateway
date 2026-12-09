@@ -127,10 +127,10 @@ def register_client(gw: Gateway, scopes=("training:read", "training:write"), red
     return client_id, secret
 
 
-async def form_post(http: httpx2.AsyncClient, path: str, items, **kwargs) -> httpx2.Response:
+async def form_post(http: httpx2.AsyncClient, path: str, items, headers=None, **kwargs) -> httpx2.Response:
     pairs = list(items.items()) if hasattr(items, "items") else list(items)
     return await http.post(path, content=urlencode(pairs).encode("ascii"),
-                           headers={"Content-Type": "application/x-www-form-urlencoded"}, **kwargs)
+                           headers={"Content-Type": "application/x-www-form-urlencoded", **(headers or {})}, **kwargs)
 
 
 async def authorize(gw: Gateway, client_id: str, challenge: str, scopes: str | None = "training:read",
@@ -621,3 +621,208 @@ def test_create_client_set_scopes_and_revoke_all(tmp_path, capsys, backend):
     assert run_auth_command(["set-scopes", *base, "--client-id", "nope", "--max-scopes", "training:read"], env) == 1
 
     assert run_auth_command(["revoke-all", "--auth-db", str(auth_db)], env) == 0
+
+
+# --- review round 1 (PR 3) -------------------------------------------------------------
+
+def basic_header(client_id: str, secret: str) -> dict[str, str]:
+    raw = f"{client_id}:{secret}".encode()
+    return {"Authorization": "Basic " + base64.b64encode(raw).decode("ascii")}
+
+
+async def test_metadata_auth_methods_all_work_at_token(gw):
+    """M3: both advertised client authentication methods are accepted at /token and /revoke."""
+    body = (await gw.http.get("/.well-known/oauth-authorization-server")).json()
+    assert set(body["token_endpoint_auth_methods_supported"]) == {"client_secret_post", "client_secret_basic"}
+    client_id, secret = register_client(gw)
+    verifier, challenge = pkce()
+    code = await consent(gw, await github_state(gw, client_id, challenge))
+    exchange = {"grant_type": "authorization_code", "code": code, "redirect_uri": REDIRECT,
+                "code_verifier": verifier}
+    response = await form_post(gw.http, "/token", exchange, headers=basic_header(client_id, secret))
+    assert response.status_code == 200, response.text
+    tokens = response.json()
+    refreshed = await form_post(gw.http, "/token", {"grant_type": "refresh_token",
+                                                    "refresh_token": tokens["refresh_token"]},
+                                headers=basic_header(client_id, secret))
+    assert refreshed.status_code == 200, refreshed.text
+    revoked = await form_post(gw.http, "/revoke", {"token": refreshed.json()["refresh_token"]},
+                              headers=basic_header(client_id, secret))
+    assert revoked.status_code == 200, revoked.text
+    assert await mcp_status(gw, refreshed.json()["access_token"]) == 401
+
+
+async def test_basic_auth_mistakes_are_invalid_client(gw):
+    tokens = await full_login(gw)
+    client_id, secret = tokens["client_id"], tokens["client_secret"]
+    refresh = {"grant_type": "refresh_token", "refresh_token": tokens["refresh_token"]}
+    cases = [
+        ({**refresh, "client_id": "another-client"}, basic_header(client_id, secret)),  # ids differ
+        ({**refresh, "client_secret": secret}, basic_header(client_id, secret)),  # two methods
+        (refresh, basic_header(client_id, "wrong-secret")),
+        (refresh, {"Authorization": "Basic not-base64!"}),
+    ]
+    for body, headers in cases:
+        response = await form_post(gw.http, "/token", body, headers=headers)
+        assert response.status_code == 401 and response.json()["error"] == "invalid_client", response.text
+    # The token survived every refused attempt.
+    assert (await form_post(gw.http, "/token", refresh_body(tokens, tokens["refresh_token"]))).status_code == 200
+
+
+async def test_client_auth_endpoints_take_only_small_urlencoded_forms(gw):
+    """B8: a non-form body or one over 16 KiB is refused before the SDK parses it."""
+    json_body = await gw.http.post("/token", json={"grant_type": "refresh_token"})
+    assert json_body.status_code == 400
+    big = await form_post(gw.http, "/token", {"grant_type": "refresh_token", "pad": "x" * (17 * 1024)})
+    assert big.status_code == 413
+
+
+async def test_anonymous_token_flood_does_not_block_the_owner_refresh(gw):
+    """M2: requests without the client's secret share one bucket; the owner keeps its own."""
+    tokens = await full_login(gw)
+    flood = [{"grant_type": "refresh_token", "refresh_token": "x", "client_id": f"random-{i}",
+              "client_secret": "x"} for i in range(10)]
+    # Knows the client id (not a secret), not the secret: enough requests to fill any one bucket.
+    flood += [{"grant_type": "refresh_token", "refresh_token": "x", "client_id": tokens["client_id"],
+               "client_secret": "guessed"} for _ in range(61)]
+    statuses = [(await form_post(gw.http, "/token", body)).status_code for body in flood]
+    assert statuses[-1] == 429
+    response = await form_post(gw.http, "/token", refresh_body(tokens, tokens["refresh_token"]))
+    assert response.status_code == 200, response.text
+
+
+async def test_rate_limit_keys_anonymous_routes_by_the_forwarded_address():
+    """M2: behind the proxy, uvicorn rewrites the client address from X-Forwarded-For (trusted peers only)."""
+    from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
+
+    from mcp_gateway.auth.middleware import RateLimitMiddleware
+
+    async def ok(scope, receive, send):
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b""})
+
+    limited = RateLimitMiddleware(ok, max_requests=2)
+    app = ProxyHeadersMiddleware(limited, trusted_hosts="10.0.0.0/8")
+    transport = httpx2.ASGITransport(app=app, client=("10.0.0.2", 1234))
+    async with httpx2.AsyncClient(transport=transport, base_url=PUBLIC_URL) as http:
+        def get(address):
+            return http.get("/authorize", headers={"X-Forwarded-For": address})
+        assert [(await get("192.0.2.1")).status_code for _ in range(3)] == [200, 200, 429]
+        assert (await get("192.0.2.2")).status_code == 200  # another client, its own bucket
+
+
+def test_forwarded_addresses_reach_uvicorn_only_in_oauth_mode():
+    from mcp_gateway.cli import Mode, server_options
+
+    args = parse_args(["--config", "x.toml", "--public-url", PUBLIC_URL, "--auth-db", "a.db",
+                       "--forwarded-allow-ips", "172.18.0.0/16"])
+    oauth = server_options(args, Mode(name="oauth"))
+    assert oauth["proxy_headers"] is True and oauth["forwarded_allow_ips"] == "172.18.0.0/16"
+    plain = server_options(parse_args(["--config", "x.toml", "--public-url", PUBLIC_URL, "--auth-db", "a.db"]),
+                           Mode(name="oauth"))
+    assert plain["proxy_headers"] is False
+
+
+async def test_reused_authorization_code_revokes_the_tokens_it_issued(gw, auth_logs):
+    """B2 (RFC 6749 §4.1.2): a second use of a code revokes the family the first use started."""
+    client_id, secret = register_client(gw)
+    verifier, challenge = pkce()
+    code = await consent(gw, await github_state(gw, client_id, challenge))
+    exchange = {"grant_type": "authorization_code", "code": code, "redirect_uri": REDIRECT,
+                "client_id": client_id, "client_secret": secret, "code_verifier": verifier}
+    tokens = (await form_post(gw.http, "/token", exchange)).json()
+    assert await mcp_status(gw, tokens["access_token"]) != 401
+    assert (await form_post(gw.http, "/token", exchange)).status_code == 400
+    assert await mcp_status(gw, tokens["access_token"]) == 401
+    refresh = {"grant_type": "refresh_token", "refresh_token": tokens["refresh_token"],
+               "client_id": client_id, "client_secret": secret}
+    assert (await form_post(gw.http, "/token", refresh)).status_code == 400
+    assert "auth.code.reuse_revoked" in auth_logs.getvalue()
+
+
+async def test_two_consent_posts_issue_one_code(gw):
+    """B3: the pending request is claimed atomically; a replayed consent post is denied."""
+    client_id, _ = register_client(gw)
+    _, challenge = pkce()
+    state = await github_state(gw, client_id, challenge)
+    await gw.http.get("/oauth/github/callback", params={"state": state, "code": "gh-code-1"})
+    pending = gw.store.get_pending_by_state(state)
+    form = [("csrf", pending.consent_csrf), ("scope", "training:read")]
+    first = await form_post(gw.http, f"/oauth/consent?request={pending.id}", form)
+    second = await form_post(gw.http, f"/oauth/consent?request={pending.id}", form)
+    assert first.status_code == 302 and "code=" in first.headers["location"]
+    assert second.status_code != 302
+    assert gw.store.claim_pending(pending.id) is False
+
+
+async def test_github_token_is_revoked_after_the_login(gw):
+    """B5: the GitHub token is only needed to read the user id; it is deleted at GitHub afterwards."""
+    await full_login(gw)
+    assert gw.github.revoked_tokens and gw.github.revoked_tokens == gw.github.discarded_tokens
+
+
+async def test_real_github_client_deletes_the_token_and_ignores_failures():
+    seen: list[httpx2.Request] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        seen.append(request)
+        return httpx2.Response(204)
+
+    github = HttpxGitHubIdentity("example-client-id", "example-secret",
+                                 http=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)))
+    await github.revoke_token("gho_example")
+    assert seen[0].method == "DELETE"
+    assert seen[0].url.path == "/applications/example-client-id/token"
+    assert seen[0].headers["authorization"].startswith("Basic ")
+    assert b"gho_example" in seen[0].content
+
+    def broken(request: httpx2.Request) -> httpx2.Response:
+        raise httpx2.ConnectError("offline")
+
+    offline = HttpxGitHubIdentity("example-client-id", "example-secret",
+                                  http=httpx2.AsyncClient(transport=httpx2.MockTransport(broken)))
+    await offline.revoke_token("gho_example")  # no exception
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX file modes")
+def test_new_auth_database_is_private_to_its_owner(tmp_path):
+    """B7: auth.db holds digests only, but still 0600."""
+    path = tmp_path / "auth" / "auth.db"
+    AuthStore(path)
+    assert path.stat().st_mode & 0o777 == 0o600
+
+
+def test_purge_expired_deletes_old_rows_only(tmp_path):
+    """B7: expired tokens and codes do not pile up; live ones stay."""
+    store = AuthStore(tmp_path / "auth.db")
+    now = int(time.time())
+    for name, expires in (("old", now - 10), ("live", now + 600)):
+        store.save_refresh_token(TokenRow(token_digest=name, client_id="c", scopes=["training:read"],
+                                          expires_at=expires, resource=RESOURCE, subject="1",
+                                          family_id="f", revoked=False))
+    store.purge_expired(now)
+    assert store.get_refresh_token("old") is None
+    assert store.get_refresh_token("live") is not None
+
+
+async def test_offline_access_is_not_advertised(gw):
+    """B10: Claude adds offline_access only when it is in scopes_supported; refresh works without it."""
+    body = (await gw.http.get("/.well-known/oauth-authorization-server")).json()
+    assert "offline_access" not in body["scopes_supported"]
+    tokens = await full_login(gw)
+    assert tokens.get("refresh_token")
+
+
+@pytest.mark.parametrize("command", [["revoke-all"], ["set-scopes", "--client-id", "x", "--max-scopes",
+                                                      "training:read"]])
+def test_admin_commands_on_a_wrong_path_change_nothing(tmp_path, capsys, backend, command):
+    """M1: a typo in --auth-db fails and creates no empty database that would hide the mistake."""
+    config = tmp_path / "gateway.toml"
+    config.write_text(config_text(backend[1]) + PROFILE, "utf-8")
+    missing = tmp_path / "typo" / "auth.db"
+    argv = [command[0], "--auth-db", str(missing), *command[1:]]
+    if command[0] == "set-scopes":
+        argv += ["--config", str(config)]
+    assert run_auth_command(argv, {"GATEWAY_TOKEN_PEPPER": "p" * 40}) == 1
+    assert "nothing was changed" in capsys.readouterr().err
+    assert not missing.exists() and not missing.parent.exists()

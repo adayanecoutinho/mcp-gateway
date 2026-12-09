@@ -67,9 +67,17 @@ def run_auth_command(argv: list[str], environ: dict[str, str] | None = None) -> 
     args = parse_auth_args(argv)
     env = os.environ if environ is None else environ
 
+    if args.auth_command in ("revoke-all", "set-scopes"):
+        # Never create a database here: a wrong path must fail, not report success.
+        try:
+            existing = AuthStore(args.auth_db, create=False)
+        except FileNotFoundError:
+            return _error(f"no authorization database at {args.auth_db}; nothing was changed")
+
     if args.auth_command == "revoke-all":
-        AuthStore(args.auth_db).revoke_all_tokens()
-        print("revoked all tokens, codes and pending logins", file=sys.stderr)
+        access, refresh = existing.revoke_all_tokens()
+        print(f"revoked {access} access and {refresh} refresh tokens, all codes and pending logins",
+              file=sys.stderr)
         return 0
 
     config = _load(args.config)
@@ -77,7 +85,7 @@ def run_auth_command(argv: list[str], environ: dict[str, str] | None = None) -> 
         return 1
 
     if args.auth_command == "set-scopes":
-        store = AuthStore(args.auth_db)
+        store = existing
         row = store.get_client(args.client_id)
         if row is None or row.profile not in config.clients:
             return _error("client not found")
@@ -99,6 +107,8 @@ def run_auth_command(argv: list[str], environ: dict[str, str] | None = None) -> 
     if problem:
         return _error(problem)
     client_id = new_token()
+    while client_id.startswith("-"):  # an id must be usable as a command-line value
+        client_id = new_token()
     secret = new_token()
     AuthStore(args.auth_db).add_client(
         client_id, digest(env[PEPPER_ENV], secret), [CLAUDE_REDIRECT_URI], scopes, profile=args.client

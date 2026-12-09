@@ -361,14 +361,31 @@ def mode_args(**overrides) -> argparse.Namespace:
 def test_mode_refusals(overrides, message):
     config = load_config(ROOT / "gateway.example.toml")
     with pytest.raises(StartupRefused, match=message):
-        check_mode(mode_args(**overrides), config)
+        check_mode(mode_args(**overrides), config, PRIVATE_ENV)
+
+
+PRIVATE_ENV = {"GATEWAY_PRIVATE_TOKEN": "p" * 40}
+
+
+@pytest.mark.parametrize("env, message", [
+    ({}, "GATEWAY_PRIVATE_TOKEN must hold at least 32"),
+    ({"GATEWAY_PRIVATE_TOKEN": "short"}, "GATEWAY_PRIVATE_TOKEN must hold at least 32"),
+    ({**PRIVATE_ENV, "GITHUB_CLIENT_SECRET": "x"}, "must not receive OAuth secrets"),
+    ({**PRIVATE_ENV, "GATEWAY_TOKEN_PEPPER": "x" * 40}, "must not receive OAuth secrets"),
+])
+def test_private_listener_needs_a_token_and_no_oauth_secrets(env, message):
+    config = load_config(ROOT / "gateway.example.toml")
+    with pytest.raises(StartupRefused, match=message) as refused:
+        check_mode(mode_args(private_no_auth=True, private_client="local-dev"), config, env)
+    assert "x" * 40 not in str(refused.value)
 
 
 def test_private_listener_binds_any_address_and_accepts_tunnel_hosts():
     config = load_config(ROOT / "gateway.example.toml")
     mode = check_mode(mode_args(private_no_auth=True, private_client="local-dev",
-                                allowed_host=["gateway-private:8080"]), config)
+                                allowed_host=["gateway-private:8080"]), config, PRIVATE_ENV)
     assert mode.name == "private" and mode.client_id == "local-dev"
+    assert mode.private_token == "p" * 40
     assert {"127.0.0.1:*", "localhost:*", "gateway-private:8080"} <= set(mode.allowed_hosts)
 
 

@@ -18,6 +18,7 @@ import httpx2
 AUTHORIZE_URL = "https://github.com/login/oauth/authorize"
 TOKEN_URL = "https://github.com/login/oauth/access_token"
 USER_URL = "https://api.github.com/user"
+REVOKE_URL = "https://api.github.com/applications/{client_id}/token"
 TIMEOUT = 10.0
 
 
@@ -27,6 +28,8 @@ class GitHubIdentity(Protocol):
     async def exchange_code(self, *, code: str, redirect_uri: str) -> str: ...
 
     async def fetch_user_id(self, access_token: str) -> int: ...
+
+    async def revoke_token(self, access_token: str) -> None: ...
 
 
 class HttpxGitHubIdentity:
@@ -85,6 +88,23 @@ class HttpxGitHubIdentity:
             payload = response.json()
         return int(payload["id"])
 
+    async def revoke_token(self, access_token: str) -> None:
+        """Best effort: OAuth App tokens never expire, so delete it at GitHub once the id is read.
+
+        A failure is ignored; the login already has what it needs and the token is never stored.
+        """
+        try:
+            async with self._client() as client:
+                await client.request(
+                    "DELETE",
+                    REVOKE_URL.format(client_id=self._client_id),
+                    auth=(self._client_id, self._client_secret),
+                    json={"access_token": access_token},
+                    headers={"Accept": "application/vnd.github+json", "User-Agent": "mcp-gateway"},
+                )
+        except Exception:  # noqa: BLE001 - never let the cleanup break or log the login
+            return
+
     def _client(self) -> AbstractAsyncContextManager[httpx2.AsyncClient]:
         # An injected client is owned by the caller and stays open between calls.
         if self._http is not None:
@@ -101,6 +121,7 @@ class FakeGitHubIdentity:
         self.exchanged_codes: list[str] = []
         self.discarded_tokens: list[str] = []
         self.redirect_uris: list[tuple[str, str]] = []
+        self.revoked_tokens: list[str] = []
 
     def authorization_url(self, *, state: str, redirect_uri: str) -> str:
         self.redirect_uris.append(("authorize", redirect_uri))
@@ -117,3 +138,6 @@ class FakeGitHubIdentity:
     async def fetch_user_id(self, access_token: str) -> int:
         self.discarded_tokens.append(access_token)
         return self.user_id
+
+    async def revoke_token(self, access_token: str) -> None:
+        self.revoked_tokens.append(access_token)

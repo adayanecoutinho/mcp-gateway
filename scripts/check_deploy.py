@@ -1,20 +1,31 @@
 #!/usr/bin/env python3
 """Fail if the gateway deploy layout is wrong for the chosen stage (docs/deploy.md).
 
-Input: a compose file (YAML, needs PyYAML) or the JSON of `docker compose config
---format json` (standard library only; pass `-` to read it from stdin).
+Input, one of:
+  - a compose file (YAML, needs PyYAML);
+  - the JSON of `docker compose config --format json` (`-` reads stdin);
+  - with --inspect, the JSON of `docker inspect $(docker ps -q)`: the containers
+    as they really run, including labels and networks a platform such as
+    Coolify adds outside the compose file. Only environment variable names are
+    read from it, never values.
 
 Stages:
   private-only  Step 5. No service has proxy labels; the route is not open yet.
-  public        Default, step 6. mcp-gateway is the only service with proxy labels.
+  public        Default, step 6. The public gateway is the only routed service.
 
-In both stages:
-  - mcp-gateway runs in OAuth mode (--public-url and --auth-db), mounts /data/auth,
-    publishes no port, and never runs a no-auth mode;
-  - mcp-gateway-private runs --private-no-auth, has no proxy labels, is not on the
-    proxy network, and publishes ports on 127.0.0.1 only;
+Rules in both stages:
+  - no service uses `network_mode: host`;
+  - only the public gateway (default name mcp-gateway) may have proxy labels
+    (traefik.*, caddy.*, caddy_N.*, coolify.proxy*) or join a proxy network
+    (default names: proxy, coolify);
+  - the public gateway runs in OAuth mode (--public-url, --auth-db), mounts
+    /data/auth (compose input), publishes no port and never runs a no-OAuth mode;
+  - every service that runs --private-no-auth, whatever its name, publishes ports
+    on 127.0.0.1 only, has GATEWAY_PRIVATE_TOKEN and no OAuth secret in its
+    environment;
   - no service runs --insecure-dev-no-auth (local development only);
-  - every other service (the backends) has no proxy labels and no published port.
+  - every other service publishes no port. A port without a published number or
+    host address counts as published on every address.
 
 Only service names and rule names are printed, never environment values.
 """
@@ -23,53 +34,73 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
 
-PROXY_HINTS = ("traefik.", "caddy.", "coolify.proxy")
-PUBLIC = "mcp-gateway"
-PRIVATE = "mcp-gateway-private"
-PROXY_NETWORK = "proxy"
+PROXY_LABEL = re.compile(r"^(traefik|caddy(_\d+)?)([._]|$)|^coolify\.proxy", re.IGNORECASE)
+DEFAULT_PUBLIC = "mcp-gateway"
+DEFAULT_PROXY_NETWORKS = ("proxy", "coolify")
+PRIVATE_FLAG = "--private-no-auth"
+DEV_FLAG = "--insecure-dev-no-auth"
+PRIVATE_TOKEN_ENV = "GATEWAY_PRIVATE_TOKEN"
+OAUTH_SECRET_ENV = ("GITHUB_CLIENT_SECRET", "GATEWAY_TOKEN_PEPPER")
 STAGES = ("private-only", "public")
 
 
-def _command(service: dict) -> list[str]:
-    raw = service.get("command") or []
+def _words(raw) -> list[str]:
+    if not raw:
+        return []
     return raw.split() if isinstance(raw, str) else [str(part) for part in raw]
 
 
-def _labels(service: dict) -> list[str]:
+def _command(service: dict) -> list[str]:
+    return _words(service.get("entrypoint")) + _words(service.get("command"))
+
+
+def _label_keys(service: dict) -> list[str]:
     labels = service.get("labels") or []
     if isinstance(labels, dict):
-        return [f"{k}={v}" for k, v in labels.items()]
-    return [str(item) for item in labels]
+        return [str(k) for k in labels]
+    return [str(item).split("=", 1)[0] for item in labels]
 
 
 def _has_proxy_labels(service: dict) -> bool:
-    text = " ".join(_labels(service)).lower()
-    return any(hint in text for hint in PROXY_HINTS)
+    return any(PROXY_LABEL.search(key.strip()) for key in _label_keys(service))
 
 
 def _networks(service: dict) -> list[str]:
     networks = service.get("networks") or []
-    return list(networks) if isinstance(networks, (dict, list)) else []
+    return [str(n) for n in networks] if isinstance(networks, (dict, list)) else []
+
+
+def _env_names(service: dict) -> set[str]:
+    env = service.get("environment") or {}
+    if isinstance(env, dict):
+        return {str(k) for k in env}
+    return {str(item).split("=", 1)[0] for item in env}
 
 
 def _published(service: dict) -> list[tuple[str, str]]:
-    """(host_ip, published) for each published port; host_ip is '' when unbound."""
+    """(host_ip, published) per published port; host_ip '' means every address."""
     found: list[tuple[str, str]] = []
     for port in service.get("ports") or []:
         if isinstance(port, dict):
-            if port.get("published") not in (None, ""):
-                found.append((str(port.get("host_ip") or ""), str(port["published"])))
+            # No `published` means Docker picks an ephemeral port: still published.
+            found.append((str(port.get("host_ip") or ""), str(port.get("published") or "ephemeral")))
             continue
-        parts = str(port).split(":")
-        if len(parts) == 3:
+        text = str(port).split("/")[0]
+        if text.startswith("["):  # [::1]:18080:8080
+            host, _, rest = text[1:].partition("]:")
+            found.append((host, rest.split(":")[0]))
+            continue
+        parts = text.split(":")
+        if len(parts) >= 3:
             found.append((parts[0], parts[1]))
         elif len(parts) == 2:
             found.append(("", parts[0]))
         else:
-            found.append(("", parts[0]))  # a single port is published on every address
+            found.append(("", "ephemeral"))  # a single port is published on every address
     return found
 
 
@@ -84,7 +115,8 @@ def _mount_targets(service: dict) -> list[str]:
     return targets
 
 
-def check(compose: dict, stage: str = "public") -> list[str]:
+def check(compose: dict, stage: str = "public", *, public_name: str = DEFAULT_PUBLIC,
+          proxy_networks: tuple[str, ...] = DEFAULT_PROXY_NETWORKS, check_mounts: bool = True) -> list[str]:
     if stage not in STAGES:
         raise ValueError(f"unknown stage: {stage}")
     services = compose.get("services") or {}
@@ -93,50 +125,79 @@ def check(compose: dict, stage: str = "public") -> list[str]:
     for name, service in services.items():
         service = service or {}
         command = _command(service)
-        if "--insecure-dev-no-auth" in command:
-            errors.append(f"{name} must not run --insecure-dev-no-auth (local development only)")
-        if name == PUBLIC:
+        private = PRIVATE_FLAG in command
+        if str(service.get("network_mode") or "") == "host":
+            errors.append(f"{name} must not use network_mode host: it binds the server's public interfaces")
+        if DEV_FLAG in command:
+            errors.append(f"{name} must not run {DEV_FLAG} (local development only)")
+        if name == public_name:
             continue
         if _has_proxy_labels(service):
-            errors.append(f"{name} must not have proxy labels: only {PUBLIC} is routed")
-        if name == PRIVATE:
-            continue
-        if _published(service):
+            errors.append(f"{name} must not have proxy labels: only {public_name} is routed")
+        joined = sorted(set(_networks(service)) & set(proxy_networks))
+        if joined:
+            errors.append(f"{name} must not join the proxy network ({', '.join(joined)})")
+        if private:
+            for host_ip, published in _published(service):
+                if host_ip != "127.0.0.1":
+                    errors.append(f"{name} runs {PRIVATE_FLAG} and must publish port {published} on 127.0.0.1 only")
+            envs = _env_names(service)
+            if PRIVATE_TOKEN_ENV not in envs:
+                errors.append(f"{name} runs {PRIVATE_FLAG} and needs {PRIVATE_TOKEN_ENV} in its environment")
+            leaked = sorted(envs & set(OAUTH_SECRET_ENV))
+            if leaked:
+                errors.append(f"{name} runs {PRIVATE_FLAG} and must not receive OAuth secrets ({', '.join(leaked)})")
+        elif _published(service):
             errors.append(f"{name} must not publish a port")
 
-    public = services.get(PUBLIC)
+    public = services.get(public_name)
     if public is None:
-        errors.append(f"missing service: {PUBLIC}")
-    else:
-        command = _command(public)
-        for flag in ("--public-url", "--auth-db"):
-            if flag not in command:
-                errors.append(f"{PUBLIC} must run in OAuth mode ({flag})")
-        if "--private-no-auth" in command:
-            errors.append(f"{PUBLIC} must not run --private-no-auth")
-        if "/data/auth" not in _mount_targets(public):
-            errors.append(f"{PUBLIC} must mount a persistent volume at /data/auth")
-        if _published(public):
-            errors.append(f"{PUBLIC} must not publish a port: the proxy reaches it on its network")
-        labelled = _has_proxy_labels(public)
-        if stage == "public" and not labelled:
-            errors.append(f"{PUBLIC} must have proxy labels in stage public")
-        if stage == "private-only" and labelled:
-            errors.append(f"{PUBLIC} must not have proxy labels in stage private-only")
-
-    private = services.get(PRIVATE)
-    if private is not None:
-        if "--private-no-auth" not in _command(private):
-            errors.append(f"{PRIVATE} must run --private-no-auth")
-        if PROXY_NETWORK in _networks(private):
-            errors.append(f"{PRIVATE} must not join the {PROXY_NETWORK} network")
-        for host_ip, published in _published(private):
-            if host_ip != "127.0.0.1":
-                errors.append(f"{PRIVATE} must publish port {published} on 127.0.0.1 only")
+        errors.append(f"missing service: {public_name}")
+        return errors
+    command = _command(public)
+    for flag in ("--public-url", "--auth-db"):
+        if flag not in command:
+            errors.append(f"{public_name} must run in OAuth mode ({flag})")
+    if PRIVATE_FLAG in command:
+        errors.append(f"{public_name} must not run {PRIVATE_FLAG}")
+    if check_mounts and "/data/auth" not in _mount_targets(public):
+        errors.append(f"{public_name} must mount a persistent volume at /data/auth")
+    if _published(public):
+        errors.append(f"{public_name} must not publish a port: the proxy reaches it on its network")
+    labelled = _has_proxy_labels(public)
+    if stage == "public" and not labelled:
+        errors.append(f"{public_name} must have proxy labels in stage public")
+    if stage == "private-only" and labelled:
+        errors.append(f"{public_name} must not have proxy labels in stage private-only")
     return errors
 
 
-def _load(path: str) -> dict:
+def from_inspect(containers: list[dict]) -> dict:
+    """Turn `docker inspect` output into the compose shape `check` reads. Env values are dropped."""
+    services: dict[str, dict] = {}
+    for container in containers:
+        config = container.get("Config") or {}
+        host = container.get("HostConfig") or {}
+        labels = config.get("Labels") or {}
+        name = labels.get("com.docker.compose.service") or str(container.get("Name") or "").lstrip("/")
+        ports = []
+        for target, bindings in (host.get("PortBindings") or {}).items():
+            for binding in bindings or [{}]:
+                ports.append({"target": target, "host_ip": binding.get("HostIp") or "",
+                              "published": binding.get("HostPort") or ""})
+        services[name] = {
+            "entrypoint": config.get("Entrypoint") or [],
+            "command": config.get("Cmd") or [],
+            "labels": labels,
+            "network_mode": host.get("NetworkMode") or "",
+            "networks": list(((container.get("NetworkSettings") or {}).get("Networks") or {}).keys()),
+            "ports": ports,
+            "environment": {item.split("=", 1)[0]: None for item in config.get("Env") or []},
+        }
+    return {"services": services}
+
+
+def _load(path: str) -> dict | list:
     text = sys.stdin.read() if path == "-" else Path(path).read_text(encoding="utf-8")
     try:
         return json.loads(text)
@@ -152,10 +213,20 @@ def _load(path: str) -> dict:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="check_deploy", description=__doc__.splitlines()[0])
-    parser.add_argument("compose_file", nargs="?", default="docker-compose.example.yml")
+    parser.add_argument("source", nargs="?", default="docker-compose.example.yml",
+                        help="compose file, compose config JSON, or docker inspect JSON with --inspect")
     parser.add_argument("--stage", choices=STAGES, default="public")
+    parser.add_argument("--inspect", action="store_true", help="the source is `docker inspect` output")
+    parser.add_argument("--public-service", default=DEFAULT_PUBLIC, help="name of the routed gateway service")
+    defaults = ", ".join(DEFAULT_PROXY_NETWORKS)
+    parser.add_argument("--proxy-network", action="append",
+                        help=f"name of a reverse proxy network (repeatable; default: {defaults})")
     args = parser.parse_args(argv)
-    errors = check(_load(args.compose_file), args.stage)
+    data = _load(args.source)
+    compose = from_inspect(data) if args.inspect else data
+    errors = check(compose, args.stage, public_name=args.public_service,
+                   proxy_networks=tuple(args.proxy_network or DEFAULT_PROXY_NETWORKS),
+                   check_mounts=not args.inspect)
     for item in errors:
         print(f"FAIL: {item}", file=sys.stderr)
     if not errors:

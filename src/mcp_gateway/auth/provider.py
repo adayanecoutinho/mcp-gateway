@@ -75,6 +75,7 @@ class GatewayOAuthProvider:
 
     async def authorize(self, client: OAuthClientInformationFull, params: AuthorizationParams) -> str:
         self.store.purge_idle_clients()
+        self.store.purge_expired()
         resource = str(self.config.resource_server_url)
         if params.resource and params.resource.rstrip("/") != resource:
             raise AuthorizeError(error="invalid_target", error_description="invalid resource")
@@ -111,7 +112,13 @@ class GatewayOAuthProvider:
         self, client: OAuthClientInformationFull, authorization_code: str
     ) -> AuthorizationCode | None:
         row = self.store.get_auth_code(digest(self.config.token_pepper, authorization_code))
-        if row is None or row.consumed or row.client_id != client.client_id:
+        if row is None or row.client_id != client.client_id:
+            return None
+        if row.consumed:
+            # RFC 6749 §4.1.2: a code presented twice revokes the tokens it already issued.
+            if row.family_id:
+                self.store.revoke_family(row.family_id)
+                authlog.event(authlog.CODE_REUSE_REVOKED, "revoked")
             return None
         if row.expires_at < int(time.time()):
             return None
@@ -131,14 +138,15 @@ class GatewayOAuthProvider:
         self, client: OAuthClientInformationFull, authorization_code: AuthorizationCode
     ) -> OAuthToken:
         code_digest = digest(self.config.token_pepper, authorization_code.code)
-        if not self.store.consume_auth_code(code_digest):
+        family_id = new_id()
+        if not self.store.consume_auth_code(code_digest, family_id):
             raise TokenError(error="invalid_grant", error_description="invalid authorization code")
         return self._issue_pair(
             client_id=client.client_id,
             scopes=authorization_code.scopes,
             resource=authorization_code.resource,
             subject=authorization_code.subject,
-            family_id=new_id(),
+            family_id=family_id,
         )
 
     async def load_refresh_token(self, client: OAuthClientInformationFull, refresh_token: str) -> RefreshToken | None:

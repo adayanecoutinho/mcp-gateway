@@ -9,10 +9,11 @@
   authorization server, GitHub login restricted to one numeric user id.
 - **Local development** (`--insecure-dev-no-auth`): no authentication, every
   request acts as one configured client, loopback address only.
-- **Private listener** (`--private-no-auth`): no authentication, every request
-  acts as one configured client, for a container on the internal network
-  reached through the SSH tunnel. Never attached to the reverse proxy; the
-  deployment check enforces that (docs/deploy.md).
+- **Private listener** (`--private-no-auth`): no OAuth; every request needs the
+  static bearer `GATEWAY_PRIVATE_TOKEN` and acts as one configured client. For
+  a container on the internal network reached through the SSH tunnel. Never
+  attached to the reverse proxy; the deployment check enforces that
+  (docs/deploy.md).
 
 Exactly one mode must be chosen; every refusal happens before a port opens.
 """
@@ -22,6 +23,7 @@ from __future__ import annotations
 import argparse
 import ipaddress
 import logging
+import os
 import sys
 import uuid
 from dataclasses import dataclass, field
@@ -34,6 +36,7 @@ from .backend import BackendClient, BackendFailure, BackendTimeout
 from .catalog import CatalogError, build_catalog
 from .config import ConfigError, GatewayConfig, load_backend_keys, load_config
 from .policy import ClientView
+from .private import PrivateBearerMiddleware, load_private_token
 from .server import build_app, build_server
 
 EXIT_REFUSED = 2
@@ -44,6 +47,8 @@ PRIVATE_FLAG = "--private-no-auth"
 MODE_OAUTH = "oauth"
 MODE_DEV = "dev"
 MODE_PRIVATE = "private"
+# Secrets that only the OAuth container needs; the private listener refuses them.
+OAUTH_SECRET_ENV = ("GITHUB_CLIENT_SECRET", "GATEWAY_TOKEN_PEPPER")
 
 NO_MODE_REFUSAL = (
     "refusing to start: choose one mode. OAuth: --public-url and --auth-db, with the OAuth settings in "
@@ -82,10 +87,14 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     dev.add_argument("--dev-client", help="client id from the configuration that every request acts as")
     private = parser.add_argument_group("private listener mode")
     private.add_argument(PRIVATE_FLAG, dest="private_no_auth", action="store_true",
-                         help="no authentication, for the internal network behind the SSH tunnel; never on the proxy")
+                         help="no OAuth, a static bearer from GATEWAY_PRIVATE_TOKEN; for the internal network "
+                              "behind the SSH tunnel; never on the proxy")
     private.add_argument("--private-client", help="client id from the configuration that every request acts as")
     private.add_argument("--allowed-host", action="append", default=[],
                          help="extra Host header value accepted on /mcp (repeatable), e.g. gateway-private:8080")
+    oauth.add_argument("--forwarded-allow-ips",
+                       help="addresses or networks of the reverse proxy whose X-Forwarded-For is trusted, "
+                            "so the rate limit sees the real client address (e.g. 172.18.0.0/16)")
     return parser.parse_args(argv)
 
 
@@ -96,6 +105,7 @@ class Mode:
     auth: Any = None  # AuthConfig in OAuth mode
     allowed_hosts: list[str] = field(default_factory=list)
     allowed_origins: list[str] = field(default_factory=list)
+    private_token: str | None = None  # the static bearer, in private mode
     provider: Any = None  # the authorization server, in OAuth mode
     starlette: Any = None  # the app before the OAuth middlewares, for its lifespan in tests
 
@@ -130,9 +140,18 @@ def check_mode(args: argparse.Namespace, config: GatewayConfig, environ: dict[st
             raise StartupRefused(f"refusing to start: {PRIVATE_FLAG} needs --private-client <id>")
         if client not in config.clients:
             raise StartupRefused(f"refusing to start: --private-client '{client}' is not in the configuration")
+        env = os.environ if environ is None else environ
+        present = [name for name in OAUTH_SECRET_ENV if (env.get(name) or "").strip()]
+        if present:
+            raise StartupRefused(f"refusing to start: {PRIVATE_FLAG} must not receive OAuth secrets "
+                                 f"({', '.join(present)}); remove them from this container's environment")
+        try:
+            token = load_private_token(env)
+        except ValueError as exc:
+            raise StartupRefused(f"refusing to start: {PRIVATE_FLAG} needs a static bearer: {exc}") from None
         hosts = list(getattr(args, "allowed_host", []) or [])
         # Through the SSH tunnel the Host header is a loopback name with the local port.
-        return Mode(MODE_PRIVATE, client_id=client,
+        return Mode(MODE_PRIVATE, client_id=client, private_token=token,
                     allowed_hosts=["127.0.0.1:*", "localhost:*", *hosts],
                     allowed_origins=["http://127.0.0.1:*", "http://localhost:*"])
 
@@ -178,13 +197,15 @@ async def prepare(args: argparse.Namespace, *, github=None):
                         allowed_origins=mode.allowed_origins, auth_kwargs=app_auth_kwargs(mode.auth, provider),
                         extra_routes=extra_routes(mode.auth, provider))
         mode.provider, mode.starlette = provider, app
-        return wrap_app(app, mode.auth.token_pepper), mode
+        return wrap_app(app, provider), mode
 
     view = ClientView(client=config.clients[mode.client_id], config=config, catalog=catalog)
     server = build_server(lambda ctx: view, backends, view.instructions())
     app = build_app(server, host=args.host, port=args.port, allowed_hosts=mode.allowed_hosts,
                     allowed_origins=mode.allowed_origins)
     mode.starlette = app
+    if mode.name == MODE_PRIVATE:
+        return PrivateBearerMiddleware(app, mode.private_token), mode
     return app, mode
 
 
@@ -193,8 +214,8 @@ def _warn(mode: Mode) -> None:
         message = (f"WARNING: {DEV_FLAG}: no authentication. Every request acts as client "
                    f"'{mode.client_id}'. Local development only.")
     elif mode.name == MODE_PRIVATE:
-        message = (f"WARNING: {PRIVATE_FLAG}: no authentication. Every request acts as client "
-                   f"'{mode.client_id}'. Internal network only; never attach this listener to the proxy.")
+        message = (f"WARNING: {PRIVATE_FLAG}: no OAuth; a static bearer guards /mcp. Every request acts as "
+                   f"client '{mode.client_id}'. Internal network only; never attach this listener to the proxy.")
     else:
         return
     print(message, file=sys.stderr, flush=True)
@@ -209,9 +230,18 @@ async def serve(args: argparse.Namespace) -> None:
 
         configure_auth_logging()
     _warn(mode)
-    config = uvicorn.Config(app, host=args.host, port=args.port, log_level="warning", access_log=False,
-                            server_header=False)
+    config = uvicorn.Config(app, **server_options(args, mode))
     await uvicorn.Server(config).serve()
+
+
+def server_options(args: argparse.Namespace, mode: Mode) -> dict:
+    """uvicorn settings. X-Forwarded-For is trusted only from the proxy addresses
+    given (OAuth mode), so the rate limit keys anonymous routes by the real client
+    address behind the proxy; otherwise the header is ignored."""
+    forwarded = getattr(args, "forwarded_allow_ips", None) if mode.name == MODE_OAUTH else None
+    return {"host": args.host, "port": args.port, "log_level": "warning", "access_log": False,
+            "server_header": False, "proxy_headers": bool(forwarded),
+            "forwarded_allow_ips": forwarded or "127.0.0.1"}
 
 
 def main(argv: list[str] | None = None) -> int:

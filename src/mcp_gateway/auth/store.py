@@ -9,6 +9,7 @@ Connections are closed with contextlib.closing.
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import time
 from contextlib import closing
@@ -58,7 +59,8 @@ CREATE TABLE IF NOT EXISTS authorization_codes (
     redirect_uri_provided_explicitly INTEGER NOT NULL,
     resource TEXT,
     subject TEXT,
-    consumed INTEGER NOT NULL DEFAULT 0
+    consumed INTEGER NOT NULL DEFAULT 0,
+    family_id TEXT
 );
 CREATE TABLE IF NOT EXISTS access_tokens (
     token_digest TEXT PRIMARY KEY,
@@ -128,6 +130,7 @@ class AuthCodeRow:
     resource: str | None
     subject: str | None
     consumed: bool
+    family_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -155,17 +158,25 @@ def _now() -> int:
 
 
 def _connect(path: Path) -> sqlite3.Connection:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(path)
+    # mode=rw: never create a database here; only AuthStore(create=True) does.
+    conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=rw", uri=True)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     return conn
 
 
 class AuthStore:
-    def __init__(self, path: Path) -> None:
-        self.path = path
-        with closing(_connect(path)) as conn:
+    """`create=False` (the operator commands) refuses a missing database instead of creating one."""
+
+    def __init__(self, path: Path, *, create: bool = True) -> None:
+        self.path = Path(path)
+        if not self.path.is_file():
+            if not create:
+                raise FileNotFoundError(f"no authorization database at {self.path}")
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            sqlite3.connect(self.path).close()
+            os.chmod(self.path, 0o600)  # the volume directory is 700; the file is 600 outside Docker too
+        with closing(_connect(self.path)) as conn:
             conn.executescript(SCHEMA)
             conn.commit()
 
@@ -365,16 +376,19 @@ class AuthStore:
                 resource=row["resource"],
                 subject=row["subject"],
                 consumed=bool(row["consumed"]),
+                family_id=row["family_id"],
             )
 
         return self._run(work)
 
-    def consume_auth_code(self, code_digest: str) -> bool:
+    def consume_auth_code(self, code_digest: str, family_id: str) -> bool:
+        """Mark a code used once, remembering the token family it starts (to revoke it on reuse)."""
+
         def work(conn: sqlite3.Connection) -> bool:
             cur = conn.execute(
-                "UPDATE authorization_codes SET consumed = 1"
+                "UPDATE authorization_codes SET consumed = 1, family_id = ?"
                 " WHERE code_digest = ? AND consumed = 0",
-                (code_digest,),
+                (family_id, code_digest),
             )
             return cur.rowcount == 1
 
@@ -534,15 +548,40 @@ class AuthStore:
 
         self._run(work)
 
-    def revoke_all_tokens(self) -> None:
-        def work(conn: sqlite3.Connection) -> None:
-            conn.execute("UPDATE access_tokens SET revoked = 1")
-            conn.execute("UPDATE refresh_tokens SET revoked = 1")
+    def revoke_all_tokens(self) -> tuple[int, int]:
+        """Revoke everything; returns how many live (access, refresh) tokens were revoked."""
+
+        def work(conn: sqlite3.Connection) -> tuple[int, int]:
+            access = conn.execute("UPDATE access_tokens SET revoked = 1 WHERE revoked = 0").rowcount
+            refresh = conn.execute("UPDATE refresh_tokens SET revoked = 1 WHERE revoked = 0").rowcount
             conn.execute("DELETE FROM refresh_graces")
             conn.execute("DELETE FROM authorization_codes")
             conn.execute("DELETE FROM pending_requests")
+            return access, refresh
+
+        return self._run(work)
+
+    def purge_expired(self, now: int | None = None) -> None:
+        """Delete expired pending logins, codes and tokens. Revoked rows that have not expired stay,
+        because refresh reuse detection needs them."""
+        stamp = now or _now()
+
+        def work(conn: sqlite3.Connection) -> None:
+            conn.execute("DELETE FROM pending_requests WHERE created_at < ?", (stamp - PENDING_TTL_SECONDS,))
+            conn.execute("DELETE FROM authorization_codes WHERE expires_at < ?", (stamp,))
+            conn.execute("DELETE FROM access_tokens WHERE expires_at < ?", (stamp,))
+            conn.execute("DELETE FROM refresh_tokens WHERE expires_at < ?", (stamp,))
 
         self._run(work)
+
+    def claim_pending(self, pending_id: str) -> bool:
+        """Atomically take a consented pending request, so two consent posts cannot both issue a code."""
+
+        def work(conn: sqlite3.Connection) -> bool:
+            cur = conn.execute("DELETE FROM pending_requests WHERE id = ? AND github_ok = 1", (pending_id,))
+            return cur.rowcount == 1
+
+        return self._run(work)
 
 
 def _pending_from_row(row: sqlite3.Row) -> PendingRequest:

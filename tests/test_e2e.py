@@ -9,8 +9,10 @@ import sys
 import urllib.error
 import urllib.request
 
+import httpx2
 import pytest
 from mcp import Client
+from mcp.client.streamable_http import streamable_http_client
 from mcp.shared.exceptions import MCPError
 
 from conftest import DEV_ARGS, config_text, new_key, run_gateway, start_backend, wait_for_health
@@ -87,7 +89,7 @@ async def test_audit_has_no_arguments_or_content(stack):
     expected_keys = {"ts", "event", "client_id", "backend", "method", "tool", "outcome", "duration_ms",
                      "request_id"}
     assert lines and all(set(line) == expected_keys for line in lines)
-    calls = [(l["method"], l["tool"], l["outcome"]) for l in lines if l["event"] == "mcp.call"]
+    calls = [(e["method"], e["tool"], e["outcome"]) for e in lines if e["event"] == "mcp.call"]
     assert ("tools/call", "training_exercise_progression", "ok") in calls
     assert ("prompts/get", None, "ok") in calls
     assert ("resources/read", None, "ok") in calls
@@ -159,16 +161,28 @@ def test_refuses_to_start_without_backend_key(tmp_path):
         gateway.stop()
 
 
-async def test_private_listener_serves_without_token(tmp_path):
-    key = new_key()
+async def test_private_listener_needs_its_static_bearer(tmp_path):
+    key, token = new_key(), secrets.token_urlsafe(32)
     backend, backend_port = start_backend(tmp_path, key)
     gateway, port = run_gateway(tmp_path, config_text(backend_port), key, "--private-no-auth",
-                                "--private-client", "local-dev", "--host", "0.0.0.0")
+                                "--private-client", "local-dev", "--host", "0.0.0.0",
+                                env_extra={"GATEWAY_PRIVATE_TOKEN": token})
+    url = f"http://127.0.0.1:{port}/mcp"
     try:
-        wait_for_health(port, gateway)
-        async with Client(f"http://127.0.0.1:{port}/mcp") as client:
-            assert {tool.name for tool in (await client.list_tools()).tools} == ALLOWED
-        assert "--private-no-auth: no authentication" in gateway.output()
+        wait_for_health(port, gateway)  # /health stays open for the healthcheck
+        async with httpx2.AsyncClient(headers={"Authorization": f"Bearer {token}"}) as http:
+            transport = streamable_http_client(url, http_client=http, terminate_on_close=False)
+            async with Client(transport) as client:
+                assert {tool.name for tool in (await client.list_tools()).tools} == ALLOWED
+        for headers in ({}, {"Authorization": "Bearer wrong-token-of-enough-length-000000000"},
+                        {"Authorization": token}, {"Host": "127.0.0.1:1"}):
+            request = urllib.request.Request(url, data=b"{}", method="POST",
+                                             headers={"Content-Type": "application/json", **headers})
+            with pytest.raises(urllib.error.HTTPError) as refused:
+                urllib.request.urlopen(request, timeout=5)
+            assert refused.value.code == 401
+        assert "static bearer guards /mcp" in gateway.output()
+        assert token not in gateway.output()
     finally:
         gateway.stop()
         backend.stop()

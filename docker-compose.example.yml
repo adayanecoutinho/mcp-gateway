@@ -2,8 +2,10 @@
 # secret comes from the server environment through ${...}. See docs/deploy.md.
 #
 # - mcp-gateway: the only service with proxy labels; OAuth mode (ADR 006).
-# - mcp-gateway-private: no OAuth, for tests through the SSH tunnel; no labels,
-#   no proxy network, its port bound to the server's loopback only.
+# - mcp-gateway-private: no OAuth, for tests through the SSH tunnel; a static
+#   bearer (GATEWAY_PRIVATE_TOKEN) guards /mcp; no labels, no proxy network, its
+#   port bound to the server's loopback only. Profile "private": it starts only
+#   with `docker compose --profile private up -d mcp-gateway-private`.
 # - treino-mcp-http: the training backend over internal HTTP (its ADR 0012);
 #   no port, no labels, internal network only.
 # Check with: python scripts/check_deploy.py --stage public docker-compose.yml
@@ -22,6 +24,10 @@ services:
       - https://gateway.example.invalid
       - --auth-db
       - /data/auth/auth.db
+      # The proxy network's subnet: client IPs for the rate limit come from
+      # X-Forwarded-For only when the peer is in it.
+      - --forwarded-allow-ips
+      - 172.18.0.0/16
     environment:
       GITHUB_CLIENT_ID: ${GITHUB_CLIENT_ID:?}
       GITHUB_CLIENT_SECRET: ${GITHUB_CLIENT_SECRET:?}
@@ -41,10 +47,18 @@ services:
       - traefik.http.routers.mcp-gateway.rule=Host(`gateway.example.invalid`)
       - traefik.http.routers.mcp-gateway.tls=true
       - traefik.http.services.mcp-gateway.loadbalancer.server.port=8080
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     restart: unless-stopped
 
   mcp-gateway-private:
     image: mcp-gateway:local
+    profiles: ["private"]
     command:
       - --config
       - /etc/mcp-gateway/gateway.toml
@@ -57,6 +71,8 @@ services:
       - claude
     environment:
       GATEWAY_KEY_TRAINING: ${GATEWAY_KEY_TRAINING:?}
+      # At least 32 characters; the tunnel client sends Authorization: Bearer <it>.
+      GATEWAY_PRIVATE_TOKEN: ${GATEWAY_PRIVATE_TOKEN:?}
     volumes:
       - ./gateway.toml:/etc/mcp-gateway/gateway.toml:ro
     ports:
@@ -64,7 +80,15 @@ services:
       - 127.0.0.1:18080:8080
     networks:
       - mcp-internal
-    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    # Only while a test runs: stop it with `docker compose --profile private stop`.
+    restart: "no"
 
   treino-mcp-http:
     image: training-tracker:local

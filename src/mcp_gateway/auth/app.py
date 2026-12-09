@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import hmac
 
 from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.auth.provider import ProviderTokenVerifier
@@ -21,6 +22,7 @@ from .middleware import ClientSecretDigestMiddleware, RateLimitMiddleware
 from .provider import GatewayOAuthProvider
 from .routes import auth_page_routes
 from .scopes import ScopeCatalog
+from .security import digest
 from .store import AuthStore
 
 ROOT_RESOURCE_METADATA_PATH = "/.well-known/oauth-protected-resource"
@@ -74,9 +76,15 @@ def extra_routes(config: AuthConfig, provider: GatewayOAuthProvider) -> list[Rou
     return routes
 
 
-def wrap_app(app: ASGIApp, pepper: str) -> ASGIApp:
+def wrap_app(app: ASGIApp, provider: GatewayOAuthProvider) -> ASGIApp:
+    pepper = provider.config.token_pepper
     app = ClientSecretDigestMiddleware(app, pepper)
-    return RateLimitMiddleware(app)
+
+    def is_authentic_client(client_id: str, secret: str) -> bool:
+        row = provider.store.get_client(client_id)
+        return row is not None and hmac.compare_digest(row.secret_digest, digest(pepper, secret))
+
+    return RateLimitMiddleware(app, is_authentic_client=is_authentic_client)
 
 
 class TokenViews:

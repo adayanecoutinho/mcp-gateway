@@ -55,6 +55,8 @@ def auth_page_routes(provider: GatewayOAuthProvider) -> list[Route]:
         except (OSError, RuntimeError, ValueError, KeyError, TypeError, httpx2.HTTPError):
             return denied_response()
         finally:
+            if github_token:
+                await provider.github.revoke_token(github_token)
             github_token = None
             del github_token
         # Only the numeric id counts; the login name can be renamed and reclaimed.
@@ -98,6 +100,8 @@ def auth_page_routes(provider: GatewayOAuthProvider) -> list[Route]:
         # No default grant, and a write scope needs its read scope (ADR 002).
         if not granted or write_without_read(granted):
             return denied_response()
+        if not provider.store.claim_pending(pending.id):
+            return denied_response()  # another consent post already used this request
         code = provider.issue_authorization_code(pending, granted, pending.subject)
         authlog.event(authlog.LOGIN_OK, "ok")
         redirect = construct_redirect_uri(pending.redirect_uri, code=code, state=pending.client_state)
