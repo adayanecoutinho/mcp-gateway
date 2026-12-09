@@ -111,12 +111,13 @@ mcp-gateway auth create-client --config /etc/mcp-gateway/gateway.toml \
 - The redirect URI is fixed to `https://claude.ai/api/mcp/auth_callback`.
 - Claude may authenticate at `/token` with `client_secret_post` or `client_secret_basic`; its documentation does not say which, so the gateway accepts both. `offline_access` is not advertised, on purpose: the gateway always issues a refresh token, and if the scope were in `scopes_supported`, Claude would request it and `/authorize` would refuse it with `invalid_scope`, because it is in no client's maximum.
 - A request for scopes the gateway knows, but wider than the client's maximum, is narrowed to that maximum, so the consent page and the issued token carry only the granted scopes.
+- A deployment whose clients do not hold every scope of the vocabulary may list only the granted scopes in the backend vocabulary as a workaround on versions before this change. From this version on the full vocabulary, including write, can be announced again, because a wider request is narrowed.
 - In claude.ai on the web, add a custom connector with the URL `https://<gateway host>/mcp` and, in the advanced settings, the client id and secret. Then use it from the phone app.
 - Change the maximum later with `mcp-gateway auth set-scopes --config ... --auth-db ... --client-id <id> --max-scopes training:read`. It applies to tokens already issued.
 
 ## 10. Operations
 
 - **Rate limit:** 60 requests per minute. On `/token` and `/revoke` the bucket is the client's own only when the request carries its right secret; all other requests share one bucket, so a flood cannot block Claude's refresh. On `/authorize`, the GitHub callback and the consent page the bucket is the client address, read from `X-Forwarded-For` only when the peer is in `--forwarded-allow-ips`. `--forwarded-allow-ips` should be as narrow as the platform allows (ideally only the proxy's address), because any container on a trusted network can choose its own rate-limit bucket on `/authorize`. `/token` and `/revoke` take only urlencoded bodies up to 16 KiB.
-- **Logs:** audit lines on stdout (ADR 003); auth events on stderr as `<UTC time> <event> <result>`, for example `auth.login.denied denied`. No request log from uvicorn.
+- **Logs:** audit lines on stdout (ADR 003); auth events on stderr as `<UTC time> <event> <result>`, for example `auth.login.denied denied`. Startup writes `gateway.start ok` to stderr and no config values. uvicorn's own lines stay hidden (its level is warning) and it writes no request log.
 - **Rotating the GitHub client secret** affects the gateway and the knowledge-base backend at once (shared OAuth App): change both environments in the same window.
 - **Security fixes in the copied OAuth code** (`src/mcp_gateway/auth/`) must also go to the knowledge-base backend, until it moves behind the gateway and drops its own OAuth.

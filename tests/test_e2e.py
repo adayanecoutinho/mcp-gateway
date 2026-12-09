@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+import re
 import secrets
 import subprocess
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 
 import httpx2
@@ -212,3 +214,37 @@ def test_oauth_mode_starts_refuses_anonymous_calls_and_hides_request_logs(tmp_pa
     for leak in ("POST /mcp", "GET /health", "HTTP/1.1", env_extra["GATEWAY_TOKEN_PEPPER"],
                  env_extra["GITHUB_CLIENT_SECRET"]):
         assert leak not in logs
+
+
+def test_oauth_cli_writes_startup_and_auth_events_to_stderr(tmp_path):
+    """The process the CLI starts must show an auth line on stderr, not only in tests."""
+    key = new_key()
+    backend, backend_port = start_backend(tmp_path, key)
+    pepper = secrets.token_urlsafe(32)
+    env_extra = {"GITHUB_CLIENT_ID": "example-client-id", "GITHUB_CLIENT_SECRET": secrets.token_urlsafe(16),
+                 "ALLOWED_GITHUB_USER_ID": "10000001", "GATEWAY_TOKEN_PEPPER": pepper}
+    gateway, port = run_gateway(
+        tmp_path, config_text(backend_port), key, "--public-url", "https://gateway.example.invalid",
+        "--auth-db", str(tmp_path / "auth" / "auth.db"), "--forwarded-allow-ips", "192.0.2.0/24",
+        env_extra=env_extra)
+    client_id = "does-not-exist"
+    try:
+        wait_for_health(port, gateway)
+        query = urllib.parse.urlencode({
+            "response_type": "code", "client_id": client_id,
+            "redirect_uri": "https://claude.ai/api/mcp/auth_callback",
+            "code_challenge": "a" * 43, "code_challenge_method": "S256",
+            "resource": "https://gateway.example.invalid/mcp", "state": "client-state",
+        })
+        request = urllib.request.Request(f"http://127.0.0.1:{port}/authorize?{query}")
+        with pytest.raises(urllib.error.HTTPError):
+            urllib.request.urlopen(request, timeout=5)
+    finally:
+        gateway.stop()
+        backend.stop()
+    err = gateway.err_path.read_text("utf-8", "replace")
+    assert re.search(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z gateway.start ok$", err, re.M)
+    assert re.search(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z auth.client.unknown denied$", err, re.M)
+    for hidden in (client_id, pepper, env_extra["GITHUB_CLIENT_SECRET"], "192.0.2.0/24",
+                   "gateway.example.invalid", "client-state"):
+        assert hidden not in err

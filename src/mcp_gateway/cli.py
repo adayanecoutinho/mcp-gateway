@@ -228,11 +228,19 @@ async def serve(args: argparse.Namespace) -> None:
 
     app, mode = await prepare(args)
     if mode.name == MODE_OAUTH:
-        from .auth.logging import configure_auth_logging
+        from .auth.logging import GATEWAY_START, configure_auth_logging, event
 
         configure_auth_logging()
     _warn(mode)
+    # uvicorn applies its dictConfig in Config(). The installed config leaves
+    # existing loggers enabled, and the auth logger does not propagate, so the
+    # handler above is not swallowed. Re-apply after that config, then emit the
+    # startup line: a silent process was a level and a missing event, not a
+    # blocked stream.
     config = uvicorn.Config(app, **server_options(args, mode))
+    if mode.name == MODE_OAUTH:
+        configure_auth_logging()
+        event(GATEWAY_START, "ok")
     await uvicorn.Server(config).serve()
 
 

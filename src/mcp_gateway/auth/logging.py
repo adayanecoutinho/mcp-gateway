@@ -22,6 +22,7 @@ TOKEN_REVOKED = "auth.token.revoked"
 CODE_REUSE_REVOKED = "auth.code.reuse_revoked"
 AUTHORIZE_DENIED = "auth.authorize.denied"
 AUTHORIZE_SCOPE_NARROWED = "auth.authorize.scope_narrowed"
+GATEWAY_START = "gateway.start"
 
 _FORMATTER_MARK = "_mcp_gateway_auth_events"
 
@@ -40,6 +41,7 @@ def configure_auth_logging(*, stream: TextIO | None = None) -> None:
     propagate is False so these lines do not go through the root logger.
     """
     log = logging.getLogger(LOGGER_NAME)
+    log.disabled = False
     log.setLevel(logging.INFO)
     log.propagate = False
     target = sys.stderr if stream is None else stream
