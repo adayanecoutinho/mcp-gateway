@@ -1,6 +1,9 @@
 # Architecture
 
-> **Draft.** This describes the intended design. Nothing here is implemented yet. Decisions are in [docs/adr](docs/adr/README.md).
+> **Partly implemented.** Decisions are in [docs/adr](docs/adr/README.md).
+>
+> - **Implemented:** MCP edge, policy, router, backend clients with the signed assertion, audit, `/health`, and a local development mode without authentication that every request uses as one configured client.
+> - **Not yet:** the authorization server. Until it exists, the gateway starts only with `--insecure-dev-no-auth` on a loopback address.
 
 ## Components
 
@@ -13,10 +16,25 @@
 | Backend clients | One stateless MCP client per backend, with a signed identity assertion on every request | [005](docs/adr/005-identity-assertion-to-backends.md) |
 | Audit | One JSON line per request, without arguments, results or URIs | [003](docs/adr/003-audit-log-without-content.md) |
 
+## Code map
+
+| Module | Component |
+|---|---|
+| `src/mcp_gateway/config.py` | configuration: backends, public names, clients; refuses collisions, unknown scopes and short keys |
+| `src/mcp_gateway/naming.py` | public names and the whole-word rewriting of original names |
+| `src/mcp_gateway/catalog.py` | router: public names and URI schemes to backends, read once at start |
+| `src/mcp_gateway/policy.py` | policy: what one client may list and call; composed instructions |
+| `src/mcp_gateway/backend.py` | backend client: one stateless MCP request per call, each HTTP request signed |
+| `src/mcp_gateway/assertion.py` | the `X-Gateway-Assertion` format |
+| `src/mcp_gateway/audit.py` | audit line |
+| `src/mcp_gateway/server.py` | MCP edge on the SDK low-level server, `/mcp` and `/health` |
+| `src/mcp_gateway/cli.py` | start-up checks and the development mode |
+| `examples/fictional_backend/` | a fictional backend that verifies the assertion with the standard library |
+
 ## Flow of one tool call
 
 1. The client calls `tools/call` with a public name, for example `training_session_summary`, and its bearer token.
-2. The MCP edge validates the token: lookup of the opaque token's digest, expiry and binding to the gateway resource.
+2. The MCP edge validates the token: lookup of the opaque token's digest, expiry and binding to the gateway resource. (Not yet implemented: in development mode every request acts as the client named by `--dev-client`.)
 3. Policy checks that the public name is on the client allowlist and that the token holds the backend scope. If not, the answer is "unknown tool", the same as for a tool that does not exist.
 4. The router resolves the public name to the backend and its original tool name.
 5. The backend client opens one Streamable HTTP request to the backend on the internal network, with a fresh `X-Gateway-Assertion` for that backend, method and tool.

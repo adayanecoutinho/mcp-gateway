@@ -19,6 +19,14 @@ jobs:
       - name: Scan full history for secrets
         run: docker run --rm -v "$PWD:/repo" zricethezav/gitleaks:v8.24.3 detect --source /repo --redact -v
 
+  tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - name: Run tests on Python 3.12 with the locked dependencies
+        run: uv run --locked --python 3.12 pytest -q
+
   markdown-lint:
     runs-on: ubuntu-latest
     steps:

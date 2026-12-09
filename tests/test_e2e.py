@@ -1,0 +1,158 @@
+"""End to end on loopback: client -> gateway -> fictional backend, all real processes."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+
+import pytest
+from mcp import Client
+from mcp.shared.exceptions import MCPError
+
+from conftest import DEV_ARGS, config_text, new_key, run_gateway, start_backend, wait_for_health
+
+pytestmark = pytest.mark.anyio
+
+# Marker words carried in arguments and echoed back in results. None may
+# appear in any log of the gateway or the backend (ADR 003).
+MARKERS = ("ZEBRAMARKER", "QUOKKAMARKER")
+ALLOWED = {"training_session_summary", "training_exercise_progression", "training_constraints",
+           "training_cycle_state"}
+# "auto" negotiates 2026-07-28 through server/discover; "legacy" uses the initialize handshake.
+MODES = ["auto", "legacy"]
+
+
+def audit_lines(proc) -> list[dict]:
+    return [json.loads(line) for line in proc.stdout().splitlines() if line.startswith("{")]
+
+
+@pytest.mark.parametrize("mode", MODES)
+async def test_client_sees_only_allowed_tools_and_calls_reach_backend(stack, mode):
+    async with Client(stack["url"], mode=mode) as client:
+        tools = {tool.name for tool in (await client.list_tools()).tools}
+        assert tools == ALLOWED
+
+        result = await client.call_tool("training_exercise_progression", {"exercise": MARKERS[0]})
+        assert MARKERS[0] in result.content[0].text  # the backend accepted the assertion and answered
+
+        prompt = await client.get_prompt("training_weekly_review", {"focus": MARKERS[1]})
+        assert MARKERS[1] in prompt.messages[0].content.text
+
+        resources = (await client.list_resources()).resources
+        assert [str(r.uri) for r in resources] == ["notes://methodology/example-rules.md"]
+        read = await client.read_resource("notes://methodology/example-rules.md")
+        assert "Fictional rules" in read.contents[0].text
+
+        # Instructions are composed and cite public names only.
+        instructions = client.instructions or ""
+    assert "## Backend: training" in instructions
+    assert "training_cycle_state" in instructions
+    assert " cycle_state" not in instructions
+
+    assert "refused" not in stack["backend"].output()
+
+
+@pytest.mark.parametrize("mode", MODES)
+async def test_hidden_and_missing_tools_get_the_same_answer(stack, mode):
+    async with Client(stack["url"], mode=mode) as client:
+        errors = []
+        for name in ("training_weekly_cardio", "training_internal_maintenance", "no_such_tool"):
+            with pytest.raises(MCPError) as caught:
+                await client.call_tool(name, {})
+            errors.append((caught.value.error.code, caught.value.error.message.replace(name, "<name>")))
+        assert len(set(errors)) == 1
+
+
+async def test_audit_has_no_arguments_or_content(stack):
+    async with Client(stack["url"], mode="auto") as client:
+        await client.call_tool("training_exercise_progression", {"exercise": MARKERS[0]})
+        await client.get_prompt("training_weekly_review", {"focus": MARKERS[1]})
+        await client.read_resource("notes://methodology/example-rules.md")
+        with pytest.raises(MCPError):
+            await client.call_tool("training_weekly_cardio", {"note": MARKERS[1]})
+
+    for proc in (stack["gateway"], stack["backend"]):
+        text = proc.output()
+        for marker in MARKERS:
+            assert marker not in text
+        assert "notes://" not in text  # resource URIs are never logged
+        assert stack["key"] not in text
+        assert "X-Gateway-Assertion" not in text and "eyJ" not in text
+
+    lines = audit_lines(stack["gateway"])
+    expected_keys = {"ts", "event", "client_id", "backend", "method", "tool", "outcome", "duration_ms",
+                     "request_id"}
+    assert lines and all(set(line) == expected_keys for line in lines)
+    calls = [(l["method"], l["tool"], l["outcome"]) for l in lines if l["event"] == "mcp.call"]
+    assert ("tools/call", "training_exercise_progression", "ok") in calls
+    assert ("prompts/get", None, "ok") in calls
+    assert ("resources/read", None, "ok") in calls
+    assert ("tools/call", "training_weekly_cardio", "denied") in calls
+    assert all(line["client_id"] == "local-dev" for line in lines)
+
+
+def test_backend_refuses_requests_without_assertion(stack):
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}).encode()
+    request = urllib.request.Request(
+        f"http://127.0.0.1:{stack['backend_port']}/mcp", data=body, method="POST",
+        headers={"Content-Type": "application/json", "Accept": "application/json, text/event-stream"},
+    )
+    with pytest.raises(urllib.error.HTTPError) as caught:
+        urllib.request.urlopen(request, timeout=5)
+    assert caught.value.code == 401
+    assert json.loads(caught.value.read()) == {"error": "identity.missing"}
+
+
+async def test_wrong_key_is_refused_by_backend(tmp_path):
+    backend, backend_port = start_backend(tmp_path, new_key())
+    gateway, port = run_gateway(tmp_path, config_text(backend_port), new_key(), *DEV_ARGS)
+    try:
+        # Discovery is signed with the wrong key, so the gateway refuses to start.
+        assert gateway.popen.wait(timeout=30) == 1
+        assert "not reachable" in gateway.output()
+        assert "identity.bad_signature" in backend.output()
+    finally:
+        gateway.stop()
+        backend.stop()
+
+
+def test_name_collision_refuses_to_start(tmp_path):
+    config = config_text(18999, public_names='weekly_cardio = "training_session_summary"')
+    gateway, _ = run_gateway(tmp_path, config, new_key(), *DEV_ARGS)
+    try:
+        assert gateway.popen.wait(timeout=30) == 2
+        assert "public tool name collision" in gateway.output()
+    finally:
+        gateway.stop()
+
+
+def test_refuses_to_start_without_dev_flag(tmp_path):
+    gateway, _ = run_gateway(tmp_path, config_text(18999), new_key())
+    try:
+        assert gateway.popen.wait(timeout=30) == 2
+        assert "OAuth is not implemented" in gateway.output()
+    finally:
+        gateway.stop()
+
+
+def test_health(stack):
+    port = stack["url"].split(":")[2].split("/")[0]
+    with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=5) as response:
+        assert json.loads(response.read()) == {"status": "ok"}
+
+
+def test_module_entry_point_has_help():
+    result = subprocess.run([sys.executable, "-m", "mcp_gateway", "--help"], capture_output=True, text=True)
+    assert result.returncode == 0 and "--insecure-dev-no-auth" in result.stdout
+
+
+def test_refuses_to_start_without_backend_key(tmp_path):
+    gateway, _ = run_gateway(tmp_path, config_text(18999), None, *DEV_ARGS)
+    try:
+        assert gateway.popen.wait(timeout=30) == 2
+        assert "GATEWAY_KEY_TRAINING" in gateway.output()
+    finally:
+        gateway.stop()

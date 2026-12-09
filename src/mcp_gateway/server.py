@@ -1,0 +1,167 @@
+"""The MCP edge: an MCP server for the client, routing to backend clients (ADR 001).
+
+Handlers resolve the caller to a `ClientView`, check it, route to the
+backend that owns the public name, and write one audit line per request.
+"""
+
+from __future__ import annotations
+
+import time
+import uuid
+from collections.abc import Awaitable, Callable
+from typing import Any
+
+import mcp_types as types
+from mcp.server.context import ServerRequestContext
+from mcp.server.lowlevel import Server
+from mcp.server.transport_security import TransportSecuritySettings
+from mcp.shared.exceptions import MCPError
+from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.responses import JSONResponse
+from starlette.routing import Route
+
+from . import __version__, audit
+from .backend import BackendClient, BackendTimeout
+from .policy import ClientView
+
+ViewResolver = Callable[[ServerRequestContext[Any]], ClientView]
+
+
+def _request_id() -> str:
+    return uuid.uuid4().hex
+
+
+def _elapsed_ms(started: float) -> int:
+    return int((time.monotonic() - started) * 1000)
+
+
+def build_server(resolve_view: ViewResolver, backends: dict[str, BackendClient], instructions: str) -> Server:
+    """Build the low-level SDK server whose handlers enforce the client view."""
+
+    def audit_list(view: ClientView, method: str, started: float, request_id: str) -> None:
+        audit.record(event="mcp.list", client_id=view.client_id, backend=None, method=method, tool=None,
+                     outcome="ok", duration_ms=_elapsed_ms(started), request_id=request_id)
+
+    async def forward(view: ClientView, *, backend: str, method: str, tool: str | None,
+                      call: Callable[[str], Awaitable[Any]], started: float) -> Any:
+        request_id = _request_id()
+        outcome = "ok"
+        try:
+            return await call(request_id)
+        except BackendTimeout:
+            outcome = "timeout"
+            raise MCPError(code=types.INTERNAL_ERROR, message=f"Backend timeout (request {request_id})") from None
+        except Exception:  # noqa: BLE001 - the detail stays out of the answer and the log
+            outcome = "backend_error"
+            raise MCPError(code=types.INTERNAL_ERROR, message=f"Backend error (request {request_id})") from None
+        finally:
+            audit.record(event="mcp.call", client_id=view.client_id, backend=backend, method=method, tool=tool,
+                         outcome=outcome, duration_ms=_elapsed_ms(started), request_id=request_id)
+
+    def deny(view: ClientView, *, method: str, backend: str | None, tool: str | None, started: float) -> None:
+        audit.record(event="mcp.call", client_id=view.client_id, backend=backend, method=method, tool=tool,
+                     outcome="denied", duration_ms=_elapsed_ms(started), request_id=_request_id())
+
+    async def list_tools(ctx, params) -> types.ListToolsResult:
+        started, view = time.monotonic(), resolve_view(ctx)
+        result = types.ListToolsResult(tools=view.tools())
+        audit_list(view, "tools/list", started, _request_id())
+        return result
+
+    async def call_tool(ctx, params: types.CallToolRequestParams) -> types.CallToolResult:
+        started, view = time.monotonic(), resolve_view(ctx)
+        route = view.tool(params.name)
+        if route is None:
+            # Same answer whether the tool is off the allowlist or does not exist (ADR 002).
+            known = view.catalog.tools.get(params.name)
+            deny(view, method="tools/call", backend=known[0].backend if known else None,
+                 tool=params.name if known else None, started=started)
+            raise MCPError(code=types.INVALID_PARAMS, message=f"Unknown tool: {params.name}")
+        client = backends[route.backend]
+        return await forward(
+            view, backend=route.backend, method="tools/call", tool=route.public, started=started,
+            call=lambda rid: client.call_tool(route.original, params.arguments, subject=view.client_id,
+                                              scopes=view.scopes_for(route.backend), request_id=rid),
+        )
+
+    async def list_prompts(ctx, params) -> types.ListPromptsResult:
+        started, view = time.monotonic(), resolve_view(ctx)
+        result = types.ListPromptsResult(prompts=view.prompts())
+        audit_list(view, "prompts/list", started, _request_id())
+        return result
+
+    async def get_prompt(ctx, params: types.GetPromptRequestParams) -> types.GetPromptResult:
+        started, view = time.monotonic(), resolve_view(ctx)
+        route = view.prompt(params.name)
+        if route is None:
+            known = view.catalog.prompts.get(params.name)
+            deny(view, method="prompts/get", backend=known[0].backend if known else None, tool=None,
+                 started=started)
+            raise MCPError(code=types.INVALID_PARAMS, message=f"Unknown prompt: {params.name}")
+        client = backends[route.backend]
+        return await forward(
+            view, backend=route.backend, method="prompts/get", tool=None, started=started,
+            call=lambda rid: client.get_prompt(route.original, params.arguments, subject=view.client_id,
+                                               scopes=view.scopes_for(route.backend), request_id=rid),
+        )
+
+    async def list_resources(ctx, params) -> types.ListResourcesResult:
+        started, view = time.monotonic(), resolve_view(ctx)
+        result = types.ListResourcesResult(resources=view.resources())
+        audit_list(view, "resources/list", started, _request_id())
+        return result
+
+    async def list_resource_templates(ctx, params) -> types.ListResourceTemplatesResult:
+        started, view = time.monotonic(), resolve_view(ctx)
+        result = types.ListResourceTemplatesResult(resource_templates=view.resource_templates())
+        audit_list(view, "resources/templates/list", started, _request_id())
+        return result
+
+    async def read_resource(ctx, params: types.ReadResourceRequestParams) -> types.ReadResourceResult:
+        started, view = time.monotonic(), resolve_view(ctx)
+        uri = str(params.uri)
+        backend = view.resource_backend(uri)
+        if backend is None:
+            deny(view, method="resources/read", backend=None, tool=None, started=started)
+            raise MCPError(code=types.INVALID_PARAMS, message="Resource not found")
+        client = backends[backend]
+        return await forward(
+            view, backend=backend, method="resources/read", tool=None, started=started,
+            call=lambda rid: client.read_resource(uri, subject=view.client_id,
+                                                  scopes=view.scopes_for(backend), request_id=rid),
+        )
+
+    return Server(
+        "mcp-gateway",
+        version=__version__,
+        instructions=instructions,
+        on_list_tools=list_tools,
+        on_call_tool=call_tool,
+        on_list_prompts=list_prompts,
+        on_get_prompt=get_prompt,
+        on_list_resources=list_resources,
+        on_list_resource_templates=list_resource_templates,
+        on_read_resource=read_resource,
+    )
+
+
+async def health(_: Request) -> JSONResponse:
+    return JSONResponse({"status": "ok"})
+
+
+def build_app(server: Server, *, host: str, port: int) -> Starlette:
+    """Streamable HTTP at /mcp (stateless, JSON responses) and /health."""
+    security = TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=[f"{host}:{port}", f"127.0.0.1:{port}", f"localhost:{port}"],
+        allowed_origins=[f"http://{host}:{port}", f"http://127.0.0.1:{port}", f"http://localhost:{port}"],
+    )
+    return server.streamable_http_app(
+        streamable_http_path="/mcp",
+        stateless_http=True,
+        json_response=True,
+        transport_security=security,
+        host=host,
+        custom_starlette_routes=[Route("/health", health, methods=["GET"])],
+    )
