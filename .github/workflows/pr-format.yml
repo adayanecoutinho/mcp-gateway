@@ -1,0 +1,40 @@
+name: PR format
+
+# Checks the title and the description of a pull request. It reads only the
+# event payload: no checkout, no third-party action, no token permissions.
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+
+permissions: {}
+
+jobs:
+  pr-format:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check title and description
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          errors=""
+          fail() { errors="${errors}- $1"$'\n'; }
+
+          printf '%s\n' "$PR_TITLE" | grep -Eq '^(feat|fix|docs|test|refactor|chore): [^[:space:]]' \
+            || fail "Title must look like '<type>: <summary>' with type feat, fix, docs, test, refactor or chore (got: '$PR_TITLE')."
+
+          body="$(printf '%s\n' "$PR_BODY" | tr -d '\r')"
+          for section in "Why" "What changes" "Decisions made here" "Security and privacy" "Checks" "Not in this PR"; do
+            printf '%s\n' "$body" | grep -Eq "^## ${section}[[:space:]]*$" \
+              || fail "Missing section '## ${section}'. Keep all six sections, with \"None.\" when empty."
+          done
+
+          printf '%s\n' "$body" | grep -Eiq 'Generated with|Co-Authored-By' \
+            && fail "Description has an attribution line ('Generated with' or 'Co-Authored-By'). Remove it."
+
+          if [ -n "$errors" ]; then
+            printf 'PR format check failed:\n%s\nSee .github/pull_request_template.md.\n' "$errors"
+            printf '::error title=PR format::%s\n' "$(printf '%s' "$errors" | tr '\n' ' ')"
+            exit 1
+          fi
+          echo "PR title and description follow the format."
