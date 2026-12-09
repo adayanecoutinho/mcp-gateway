@@ -1,7 +1,8 @@
 # 006. Own authorization server, reusing the knowledge-base backend's GitHub OAuth App for login
 
-- **Status:** Proposed
+- **Status:** Proposed, amended
 - **Date:** 2026-12-09
+- **Amended:** 2026-12-09, implementation details (see the last section)
 
 ## Context
 
@@ -38,3 +39,18 @@ The owner decided (2026-12-09) to reuse that backend's GitHub OAuth App for the 
 - Adding the second callback URL is a change in the OAuth App settings. The owner makes it, before the first end-to-end login test.
 - The owner should check whether wildcard matching is enabled on the existing callback and disable it if nothing needs it.
 - Security fixes in the copied OAuth code must be applied in both repositories until the knowledge-base backend moves behind the gateway and its own OAuth is removed in a later ADR.
+
+## Amendment: details fixed by the implementation
+
+The authorization server in `src/mcp_gateway/auth/` filled gaps this ADR left open:
+
+- **Client and profile.** The OAuth client id is random and lives in `auth.db`; the tool allowlist lives in the gateway configuration. `mcp-gateway auth create-client --client <name>` links the client to the `[clients.<name>]` profile. Its maximum scopes must fit inside the profile. On each request, the effective scopes are the token scopes ∩ the client's maximum in `auth.db` ∩ the profile, so lowering a maximum also narrows tokens already issued.
+- **Names in logs and assertions.** The audit line and the backend assertion carry the profile name, never the OAuth client id. Auth events carry only an event name and an outcome.
+- **Own pepper name.** The pepper is `GATEWAY_TOKEN_PEPPER`, at least 32 characters, so it cannot be mistaken for the knowledge-base backend's pepper. The GitHub variables keep that backend's names, because their values are the same.
+- **Consent.** The page lists backends and their scopes from the configuration, all unticked. A write scope without its read scope is refused at consent, not only on the command line. When the authorization request has no `scope` parameter, the page offers the client's maximum.
+- **Resource metadata** is published at `/.well-known/oauth-protected-resource/mcp` and also at the root path.
+- **Private listener.** A third start mode, `--private-no-auth --private-client <name>`, runs without OAuth for tests through the SSH tunnel, like the knowledge-base backend's private container. It may bind a non-loopback address, which the development mode never does, so the two are separate flags. After review it is no longer open: it needs a static bearer from `GATEWAY_PRIVATE_TOKEN` (at least 32 characters, compared in constant time) on every path but `/health`, so a mistake in the layout does not expose the backends anonymously. It refuses to start without that token, together with any OAuth flag or OAuth secret in its environment (`GITHUB_CLIENT_SECRET`, `GATEWAY_TOKEN_PEPPER`), or with the development mode. The deploy check (`scripts/check_deploy.py`) applies its rules to any service that runs the flag, whatever its name: no proxy labels (including suffixed ones such as `caddy_0`), no proxy network, no host networking, ports on the server's loopback only, the token present and no OAuth secret. With `--inspect` it reads `docker inspect` output, to catch labels or networks a platform adds outside the compose file.
+- **Client authentication.** The SDK's metadata advertises `client_secret_post` and `client_secret_basic`. Claude's connector documentation does not say which one it sends for a pre-registered secret, so both are accepted at `/token` and `/revoke`; a request that uses both, or names two different client ids, is refused with `invalid_client`.
+- **Rate limit.** `/token` and `/revoke` are limited per client only when the request carries that client's right secret; every other request shares one bucket, so a flood that knows the client id (it is not a secret) cannot exhaust the owner's refresh. Other auth routes are limited per address, the real one behind the proxy when `--forwarded-allow-ips` names the proxy network.
+- **Code reuse.** A second use of an authorization code revokes the token family the first use issued (RFC 6749 §4.1.2). The GitHub token is deleted at GitHub right after the user id is read.
+- **Per-token instructions.** The server instructions are composed for the current token's profile and scopes, so a backend the token cannot see is not described to it.

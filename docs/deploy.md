@@ -1,0 +1,120 @@
+# Deploy runbook
+
+How the gateway goes to the server: step 5 (private deploy, tested through the SSH tunnel) and step 6 (the public route). Hosts in this file are fictional (`gateway.example.invalid`); the real host lives in the server configuration. Secrets are named here, never written: their values live only in the server environment.
+
+Decisions behind it: [ADR 006](adr/006-own-authorization-server-and-shared-github-login.md) (OAuth and the shared GitHub OAuth App), [ADR 005](adr/005-identity-assertion-to-backends.md) (the assertion to the backend), [ADR 003](adr/003-audit-log-without-content.md) (logs).
+
+## 1. Who does what
+
+| Who | Task | When |
+|---|---|---|
+| Owner | Add the gateway callback as a **second** callback URL on the existing GitHub OAuth App (section 2) | before the first end-to-end login, step 6 |
+| Owner | Choose the gateway subdomain | before step 5 |
+| Infra | Containers, volume, networks, environment, deploy check, healthchecks (sections 3 to 8) | step 5 |
+| Infra | Proxy route with TLS on port 443 for `mcp-gateway` only | step 6, after the security review |
+| Owner | Create the Claude client on the server and add the connector in claude.ai | step 7 |
+
+## 2. GitHub OAuth App (owner)
+
+The gateway reuses the knowledge-base backend's OAuth App (ADR 006).
+
+1. Open the OAuth App settings in GitHub. **Do not change the first callback URL**: it belongs to the knowledge-base backend, and GitHub falls back to it when a request has no `redirect_uri`.
+2. Click **Add callback URL** and enter `https://<gateway host>/oauth/github/callback`. GitHub accepts up to 10 callback URLs.
+3. Leave wildcard matching **off** for the new callback. Check whether it is on for the existing one, and turn it off if nothing needs it.
+4. Nothing else changes: same client id and secret, same allowed numeric user id.
+
+The gateway always sends its own callback as `redirect_uri`, in the authorization request and in the code exchange. The tests check both.
+
+## 3. Image and containers (Infra)
+
+Build the image from this repository: `docker build -t mcp-gateway:<version> .`. Use [docker-compose.example.yml](../docker-compose.example.yml) as the template. Three services:
+
+| Service | Command | Networks | Ports | Proxy labels |
+|---|---|---|---|---|
+| `mcp-gateway` | OAuth mode: `--public-url https://<gateway host> --auth-db /data/auth/auth.db --forwarded-allow-ips <proxy subnet>` | `proxy`, `mcp-internal` | none | yes, step 6 only |
+| `mcp-gateway-private` | `--private-no-auth --private-client claude`, profile `private` | `mcp-internal` | `127.0.0.1:18080:8080` (server loopback) | never |
+| `treino-mcp-http` | `treino mcp --http` (training backend, its ADR 0012) | `mcp-internal` | none | never |
+
+- Both gateway services read the same configuration file, mounted read-only at `/etc/mcp-gateway/gateway.toml`. Start from [gateway.example.toml](../gateway.example.toml) and set the backend URL to `http://treino-mcp-http:8000/mcp`.
+- The image runs as uid 10001 (`gateway`), never as root. Both gateway services also run with a read-only root file system (`tmpfs` on `/tmp`), `cap_drop: [ALL]` and `no-new-privileges`.
+- `mcp-gateway-private` is in the compose profile `private`, with `restart: "no"`: a plain `docker compose up -d` never starts it (section 7).
+- `mcp-gateway` needs outbound HTTPS to `github.com` and `api.github.com` for the login. The backends need no route to the internet from the gateway.
+- `--insecure-dev-no-auth` is for a developer machine only. It binds a loopback address and never runs on the server; the deploy check fails if any service uses it.
+
+## 4. The `auth.db` volume (Infra)
+
+- A named volume mounted at `/data/auth` on `mcp-gateway` only. The image creates that directory owned by uid 10001 with mode 700, so a **new** named volume inherits both. An existing directory or bind mount must be set by hand: `chown 10001 <dir> && chmod 700 <dir>`.
+- `auth.db` holds client secret digests and token digests, never a token or secret in plaintext. Keyed by `GATEWAY_TOKEN_PEPPER`.
+- Back it up with the other volumes and test a restore once. Losing it only signs every client out; no data is lost.
+- Kill switch: `mcp-gateway auth revoke-all --auth-db /data/auth/auth.db`, deleting `auth.db`, or rotating `GATEWAY_TOKEN_PEPPER` signs every client out at once. `revoke-all` prints how many live tokens it revoked; on a path with no database it fails and changes nothing, so a typo cannot pass for success.
+- A database created by an earlier version is migrated in place on start (additive columns only).
+- `auth.db` is created with mode 600. Expired logins, codes and tokens are deleted on each new authorization.
+
+## 5. Environment (Infra)
+
+Names only. Values go into the server environment (Coolify secrets), never into Git or the compose file.
+
+| Variable | Service | Content |
+|---|---|---|
+| `GITHUB_CLIENT_ID` | `mcp-gateway` | client id of the shared OAuth App |
+| `GITHUB_CLIENT_SECRET` | `mcp-gateway` | client secret of the shared OAuth App (same value as the knowledge-base backend) |
+| `ALLOWED_GITHUB_USER_ID` | `mcp-gateway` | the one numeric GitHub user id allowed to sign in |
+| `GATEWAY_TOKEN_PEPPER` | `mcp-gateway`; also in the shell that runs `mcp-gateway auth create-client` | at least 32 random characters, own to the gateway; never the knowledge-base backend's pepper |
+| `GATEWAY_PRIVATE_TOKEN` | `mcp-gateway-private` only | the static bearer of the private listener: at least 32 random characters; the tunnel client sends `Authorization: Bearer <it>` |
+| `PROXY_SUBNET` | `mcp-gateway` (compose interpolation into `--forwarded-allow-ips`) | the `proxy` network's subnet, from `docker network inspect proxy` (section 6); not a secret |
+| `GATEWAY_KEY_TRAINING` | both gateway services | assertion key for the training backend: base64url of at least 32 random bytes |
+| `TREINO_GATEWAY_HMAC_KEY` | `treino-mcp-http` | the same value as `GATEWAY_KEY_TRAINING` |
+| `TREINO_MCP_HTTP_HOST`, `TREINO_MCP_HTTP_PORT`, `TREINO_MCP_ALLOWED_HOSTS` | `treino-mcp-http` | `0.0.0.0`, `8000`, `treino-mcp-http:8000` |
+
+The gateway refuses to start when an OAuth setting is missing or malformed, and names the setting, never its value. The private listener refuses to start without `GATEWAY_PRIVATE_TOKEN`, or with `GITHUB_CLIENT_SECRET` or `GATEWAY_TOKEN_PEPPER` in its environment. A key is generated with `python -c "import secrets; print(secrets.token_urlsafe(32))"`.
+
+## 6. Networks (Infra)
+
+- `mcp-internal`: shared by the two gateway services and the backends. The training backend joins only this network (plus whatever it needs for its own database, as in its deploy docs).
+- `proxy`: the reverse proxy's network. Only `mcp-gateway` joins it.
+- No backend publishes a port. `mcp-gateway` publishes none either: the proxy reaches it on `proxy`.
+- No service uses `network_mode: host`.
+- `--forwarded-allow-ips` on `mcp-gateway` must be the **real** subnet of the `proxy` network, read on the server with `docker network inspect proxy --format '{{range .IPAM.Config}}{{.Subnet}}{{end}}'`. The compose example takes it from `PROXY_SUBNET` and has no default on purpose: Docker numbers networks in creation order, so a guessed value such as `172.18.0.0/16` may be `mcp-internal`'s, which would let the backends forge client addresses, or nobody's, which would make every anonymous request share one bucket again. `X-Forwarded-For` is trusted only from that subnet; without the flag the header is ignored.
+
+## 7. Step 5: private test through the SSH tunnel (Infra)
+
+1. Deploy with **no proxy labels** on any service.
+2. Run the deploy check for this stage: `python scripts/check_deploy.py --stage private-only docker-compose.yml` (or pipe `docker compose config --format json` into `python scripts/check_deploy.py --stage private-only -`, which needs no PyYAML). If the platform names the proxy network otherwise, add `--proxy-network <name>` (repeatable; default `proxy` and `coolify`); if the gateway service has another name, `--public-service <name>`.
+3. Start the private listener only for the test: `docker compose --profile private up -d mcp-gateway-private`. Then check what really runs, including labels and networks the platform adds: `docker inspect $(docker ps -q) > inspect.json && python scripts/check_deploy.py --inspect --stage private-only inspect.json` (it reads variable names, never values).
+4. From the owner's machine: `ssh -L 18080:127.0.0.1:18080 <server>`, then point an MCP client at `http://127.0.0.1:18080/mcp` with the header `Authorization: Bearer <GATEWAY_PRIVATE_TOKEN>`. Without it every path but `/health` answers 401. Every request acts as the `claude` profile. This exercises the configuration, the routing, the assertion to the real training backend and the audit log.
+5. Stop it after the test: `docker compose --profile private stop mcp-gateway-private`.
+6. Check the logs with fictional calls: one JSON audit line per request, with no argument, result, resource URI, token or assertion (ADR 003).
+7. The OAuth login cannot run end to end yet, because GitHub must reach the public callback. `mcp-gateway` can still start in OAuth mode without labels: its `/health` answers, and `POST /mcp` without a token answers 401.
+
+## 8. Step 6: opening the route (Infra, after the owner approves)
+
+1. Gate: a security review by a reviewer other than the author, with no open high finding, and the owner's approval.
+2. DNS for the gateway subdomain to the existing reverse proxy, TLS on port 443.
+3. Add the proxy labels to `mcp-gateway` only. The route must not redirect to another host: the `resource` is exactly `https://<gateway host>/mcp`.
+4. Run `python scripts/check_deploy.py --stage public docker-compose.yml`, then the same with `--inspect` on `docker inspect` output: only `mcp-gateway` has proxy labels, it runs in OAuth mode with `/data/auth` mounted, and any service running `--private-no-auth` stays off the proxy with a loopback-only port and its token.
+5. If a firewall restricts sources in front of the proxy, allow Anthropic's published IP ranges: Claude connects from Anthropic's cloud, also from the phone app.
+6. Healthchecks: the image checks `GET /health` every 30 seconds. Add an external check of `https://<gateway host>/health`, which answers only `{"status": "ok"}`. For `treino-mcp-http`, a `POST /mcp` without the assertion answering 401 shows it is up.
+7. Smoke test from outside: `POST https://<gateway host>/mcp` without a token answers 401 with `WWW-Authenticate` pointing to `/.well-known/oauth-protected-resource/mcp`.
+
+## 9. Step 7: the Claude client (owner)
+
+Inside the `mcp-gateway` container, with `GATEWAY_TOKEN_PEPPER` in the environment:
+
+```sh
+mcp-gateway auth create-client --config /etc/mcp-gateway/gateway.toml \
+  --auth-db /data/auth/auth.db --client claude
+```
+
+- It prints `client_id` and `client_secret` once. The secret is stored only as a digest; store it in a password manager now.
+- `--client` names the `[clients.<name>]` profile whose scopes and tool allowlist apply. `--max-scopes` can narrow the scopes further.
+- The redirect URI is fixed to `https://claude.ai/api/mcp/auth_callback`.
+- Claude may authenticate at `/token` with `client_secret_post` or `client_secret_basic`; its documentation does not say which, so the gateway accepts both. `offline_access` is not advertised, on purpose: the gateway always issues a refresh token, and if the scope were in `scopes_supported`, Claude would request it and `/authorize` would refuse it with `invalid_scope`, because it is in no client's maximum.
+- In claude.ai on the web, add a custom connector with the URL `https://<gateway host>/mcp` and, in the advanced settings, the client id and secret. Then use it from the phone app.
+- Change the maximum later with `mcp-gateway auth set-scopes --config ... --auth-db ... --client-id <id> --max-scopes training:read`. It applies to tokens already issued.
+
+## 10. Operations
+
+- **Rate limit:** 60 requests per minute. On `/token` and `/revoke` the bucket is the client's own only when the request carries its right secret; all other requests share one bucket, so a flood cannot block Claude's refresh. On `/authorize`, the GitHub callback and the consent page the bucket is the client address, read from `X-Forwarded-For` only when the peer is in `--forwarded-allow-ips`. `/token` and `/revoke` take only urlencoded bodies up to 16 KiB.
+- **Logs:** audit lines on stdout (ADR 003); auth events on stderr as `<UTC time> <event> <result>`, for example `auth.login.denied denied`. No request log from uvicorn.
+- **Rotating the GitHub client secret** affects the gateway and the knowledge-base backend at once (shared OAuth App): change both environments in the same window.
+- **Security fixes in the copied OAuth code** (`src/mcp_gateway/auth/`) must also go to the knowledge-base backend, until it moves behind the gateway and drops its own OAuth.

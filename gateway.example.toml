@@ -41,3 +41,16 @@ tools = [
   "training_cycle_state",
 ]
 prompts = ["training_weekly_review"]
+
+# The profile of the Claude connector in OAuth mode. `mcp-gateway auth create-client
+# --client claude` links the pre-registered OAuth client to it: a token never gets
+# more than these scopes, and sees only these public names.
+[clients.claude]
+scopes = ["training:read"]
+tools = [
+  "training_session_summary",
+  "training_exercise_progression",
+  "training_constraints",
+  "training_cycle_state",
+]
+prompts = ["training_weekly_review"]

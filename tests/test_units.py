@@ -305,7 +305,7 @@ def test_instructions_are_truncated_at_limit():
     assert len(text) <= 600 and text.endswith(TRUNCATION_MARKER)
 
 
-# --- start-up refusals (no OAuth yet) -----------------------------------------
+# --- start-up refusals -----------------------------------------
 
 def args(**overrides) -> argparse.Namespace:
     values = dict(config=str(ROOT / "gateway.example.toml"), host="127.0.0.1", port=8080,
@@ -315,8 +315,8 @@ def args(**overrides) -> argparse.Namespace:
 
 
 @pytest.mark.parametrize("overrides, message", [
-    ({"insecure_dev": False}, "OAuth is not implemented"),
-    ({"dev_client": None}, "OAuth is not implemented"),
+    ({"insecure_dev": False}, "choose one mode"),
+    ({"dev_client": None}, "choose one mode"),
     ({"host": "0.0.0.0"}, "loopback"),
     ({"host": "203.0.113.7"}, "loopback"),
     ({"dev_client": "someone-else"}, "not in the configuration"),
@@ -337,3 +337,65 @@ async def test_prepare_refuses_without_key(monkeypatch):
     monkeypatch.delenv("GATEWAY_KEY_TRAINING", raising=False)
     with pytest.raises(StartupRefused, match="GATEWAY_KEY_TRAINING"):
         await prepare(args())
+
+
+def mode_args(**overrides) -> argparse.Namespace:
+    values = dict(config=str(ROOT / "gateway.example.toml"), host="0.0.0.0", port=8080, insecure_dev=False,
+                  dev_client=None, private_no_auth=False, private_client=None, allowed_host=[],
+                  public_url=None, auth_db=None)
+    values.update(overrides)
+    return argparse.Namespace(**values)
+
+
+@pytest.mark.parametrize("overrides, message", [
+    ({"private_no_auth": True}, "needs --private-client"),
+    ({"private_no_auth": True, "private_client": "someone-else"}, "not in the configuration"),
+    ({"private_no_auth": True, "private_client": "local-dev", "public_url": "https://gateway.example.invalid"},
+     "cannot be combined"),
+    ({"private_no_auth": True, "private_client": "local-dev", "auth_db": "/data/auth/auth.db"}, "cannot be combined"),
+    ({"insecure_dev": True, "dev_client": "local-dev", "host": "127.0.0.1", "private_no_auth": True},
+     "cannot be combined"),
+    ({"insecure_dev": True, "dev_client": "local-dev", "host": "127.0.0.1",
+      "public_url": "https://gateway.example.invalid"}, "cannot be combined"),
+])
+def test_mode_refusals(overrides, message):
+    config = load_config(ROOT / "gateway.example.toml")
+    with pytest.raises(StartupRefused, match=message):
+        check_mode(mode_args(**overrides), config, PRIVATE_ENV)
+
+
+PRIVATE_ENV = {"GATEWAY_PRIVATE_TOKEN": "p" * 40}
+
+
+@pytest.mark.parametrize("env, message", [
+    ({}, "GATEWAY_PRIVATE_TOKEN must hold at least 32"),
+    ({"GATEWAY_PRIVATE_TOKEN": "short"}, "GATEWAY_PRIVATE_TOKEN must hold at least 32"),
+    ({**PRIVATE_ENV, "GITHUB_CLIENT_SECRET": "x"}, "must not receive OAuth secrets"),
+    ({**PRIVATE_ENV, "GATEWAY_TOKEN_PEPPER": "x" * 40}, "must not receive OAuth secrets"),
+])
+def test_private_listener_needs_a_token_and_no_oauth_secrets(env, message):
+    config = load_config(ROOT / "gateway.example.toml")
+    with pytest.raises(StartupRefused, match=message) as refused:
+        check_mode(mode_args(private_no_auth=True, private_client="local-dev"), config, env)
+    assert "x" * 40 not in str(refused.value)
+
+
+def test_private_listener_binds_any_address_and_accepts_tunnel_hosts():
+    config = load_config(ROOT / "gateway.example.toml")
+    mode = check_mode(mode_args(private_no_auth=True, private_client="local-dev",
+                                allowed_host=["gateway-private:8080"]), config, PRIVATE_ENV)
+    assert mode.name == "private" and mode.client_id == "local-dev"
+    assert mode.private_token == "p" * 40
+    assert {"127.0.0.1:*", "localhost:*", "gateway-private:8080"} <= set(mode.allowed_hosts)
+
+
+def test_oauth_mode_accepts_only_the_public_host(tmp_path):
+    config = load_config(ROOT / "gateway.example.toml")
+    env = {"GITHUB_CLIENT_ID": "example-client-id", "GITHUB_CLIENT_SECRET": "example-secret",
+           "ALLOWED_GITHUB_USER_ID": "10000001", "GATEWAY_TOKEN_PEPPER": "x" * 40}
+    mode = check_mode(mode_args(public_url="https://gateway.example.invalid", auth_db=str(tmp_path / "a.db")),
+                      config, env)
+    assert mode.name == "oauth"
+    assert mode.allowed_hosts == ["gateway.example.invalid"]
+    assert mode.allowed_origins == ["https://gateway.example.invalid"]
+    assert mode.auth.resource_server_url == "https://gateway.example.invalid/mcp"
