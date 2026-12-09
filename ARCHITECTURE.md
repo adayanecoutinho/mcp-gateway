@@ -1,0 +1,45 @@
+# Architecture
+
+> **Draft.** This describes the intended design. Nothing here is implemented yet. Decisions are in [docs/adr](docs/adr/README.md).
+
+## Components
+
+| Component | Role | ADR |
+|---|---|---|
+| Authorization server | OAuth 2.1 with PKCE, GitHub login restricted to one numeric user id, consent per scope, pre-registered client, token rotation and revocation | [006](docs/adr/006-own-authorization-server-and-shared-github-login.md) |
+| MCP edge | MCP server for the client over Streamable HTTP, through the official SDK; accepts protocol revisions 2025-11-25 and 2026-07-28 | [001](docs/adr/001-python-and-official-mcp-sdk.md) |
+| Policy | Resolves the client's maximum scopes, the token scopes and the tool allowlist into what this request may see and call | [002](docs/adr/002-scopes-per-backend-and-client.md) |
+| Router | Maps public tool and prompt names, and resource URIs, to a backend; composes server instructions | [004](docs/adr/004-backend-namespacing.md) |
+| Backend clients | One stateless MCP client per backend, with a signed identity assertion on every request | [005](docs/adr/005-identity-assertion-to-backends.md) |
+| Audit | One JSON line per request, without arguments, results or URIs | [003](docs/adr/003-audit-log-without-content.md) |
+
+## Flow of one tool call
+
+1. The client calls `tools/call` with a public name, for example `training_session_summary`, and its bearer token.
+2. The MCP edge validates the token: lookup of the opaque token's digest, expiry and binding to the gateway resource.
+3. Policy checks that the public name is on the client allowlist and that the token holds the backend scope. If not, the answer is "unknown tool", the same as for a tool that does not exist.
+4. The router resolves the public name to the backend and its original tool name.
+5. The backend client opens one Streamable HTTP request to the backend on the internal network, with a fresh `X-Gateway-Assertion` for that backend, method and tool.
+6. The backend checks the assertion and the scope again, runs the tool and answers.
+7. The gateway returns the result unchanged and writes one audit line: client, backend, method, public tool name, outcome, duration, request id.
+
+Listing (`tools/list`, `resources/list`, `prompts/list`) follows steps 1 to 3, then returns only the allowed entries, under their public names.
+
+## Guarantees
+
+- **No token pass-through.** The client token stops at the gateway. Backends receive only a short assertion signed with a key for that backend.
+- **Checked twice.** A backend refuses a request without a valid assertion and the right scope, even on the internal network.
+- **No content in logs.** Arguments, results, resource URIs, tokens and assertions never reach a log line.
+- **Coexistence.** The gateway has its own issuer, resource, token store and client. A token issued by another service is refused, and the other way around.
+- **No silent collisions.** The gateway refuses to start if two public names or two resource URI schemes collide.
+
+## Deployment shape
+
+- The gateway is the only container with a public route, on its own subdomain (`gateway.example.invalid` in examples; the real host lives in configuration), on port 443.
+- Backends have no published port and no proxy route. They share an internal network with the gateway only.
+- Secrets (GitHub client secret, allowed user id, token pepper, one assertion key per backend) live in the server environment, never in Git.
+- The training backend also keeps its stdio transport over an SSH tunnel, for evaluation and maintenance.
+
+## Not passed through
+
+The gateway does not offer resource subscriptions, sampling, elicitation or `list_changed` notifications from backends in the first version. Backend lists are read at gateway start.

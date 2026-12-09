@@ -1,0 +1,12 @@
+# Architecture Decision Records
+
+Each ADR records one decision: the context, what was decided, the alternatives considered and the consequences. ADRs are immutable once accepted; a change of direction is a new ADR that supersedes the old one.
+
+| # | Decision | Status |
+|---|---|---|
+| [001](001-python-and-official-mcp-sdk.md) | Python and the official MCP SDK, as a terminating gateway | Proposed |
+| [002](002-scopes-per-backend-and-client.md) | Scopes per backend, granted per client, checked twice | Proposed |
+| [003](003-audit-log-without-content.md) | Audit log: who, which tool, when, outcome; never content | Proposed |
+| [004](004-backend-namespacing.md) | Backend namespacing: public names, routed resources, merged instructions | Proposed |
+| [005](005-identity-assertion-to-backends.md) | Identity to the backend: a short HMAC assertion, never the client token | Proposed |
+| [006](006-own-authorization-server-and-shared-github-login.md) | Own authorization server, reusing an existing GitHub OAuth App for login | Proposed |
