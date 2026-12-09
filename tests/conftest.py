@@ -90,7 +90,8 @@ class Proc:
 
 
 def base_env(**extra: str) -> dict[str, str]:
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("GATEWAY_KEY_", "EXAMPLE_BACKEND_KEY"))}
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith(("GATEWAY_", "EXAMPLE_BACKEND_KEY", "GITHUB_", "ALLOWED_GITHUB_"))}
     env["PYTHONUNBUFFERED"] = "1"
     env.update(extra)
     return env
@@ -131,11 +132,12 @@ def start_backend(tmp_path: Path, key: str) -> tuple[Proc, int]:
     return proc, port
 
 
-def run_gateway(tmp_path: Path, config: str, key: str | None, *extra_args: str, name: str = "gateway") -> tuple[Proc, int]:
+def run_gateway(tmp_path: Path, config: str, key: str | None, *extra_args: str, name: str = "gateway",
+                env_extra: dict[str, str] | None = None) -> tuple[Proc, int]:
     port = free_port()
     config_path = tmp_path / f"{name}.toml"
     config_path.write_text(config, "utf-8")
-    env = base_env(**({"GATEWAY_KEY_TRAINING": key} if key is not None else {}))
+    env = base_env(**({"GATEWAY_KEY_TRAINING": key} if key is not None else {}), **(env_extra or {}))
     args = [sys.executable, "-m", "mcp_gateway", "--config", str(config_path), "--port", str(port), *extra_args]
     return Proc(args, env, tmp_path, name), port
 

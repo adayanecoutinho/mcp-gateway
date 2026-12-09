@@ -1,6 +1,6 @@
 # mcp-gateway
 
-> **Status: under construction.** The gateway runs locally with one backend and **no authentication** (development mode only). OAuth comes in the next step; until then the gateway refuses to start without an explicit development flag.
+> **Status: under construction.** The gateway runs with one backend and its own OAuth 2.1 authorization server (GitHub login restricted to one numeric user id). It is not deployed yet: [docs/deploy.md](docs/deploy.md) is the runbook for the server.
 
 One remote MCP endpoint in front of several MCP servers, with:
 
@@ -52,7 +52,25 @@ uv run mcp-gateway --config gateway.example.toml --insecure-dev-no-auth --dev-cl
 
 The MCP endpoint is `http://127.0.0.1:8080/mcp` and the health check is `http://127.0.0.1:8080/health`. Each request writes one audit line to stdout.
 
-Without `--insecure-dev-no-auth` and `--dev-client`, or with a non-loopback `--host`, the gateway refuses to start. It also refuses on a public-name collision, a resource URI scheme used by two backends, a missing or short backend key, or a configured tool the backend does not offer.
+Without a mode, the gateway refuses to start, and `--insecure-dev-no-auth` refuses a non-loopback `--host`. It also refuses to start on a public-name collision, a resource URI scheme used by two backends, a missing or short backend key, or a configured tool the backend does not offer.
+
+## Modes
+
+Exactly one mode per process; combining them is refused.
+
+| Mode | Flags | Authentication | Where |
+|---|---|---|---|
+| OAuth | `--public-url https://gateway.example.invalid --auth-db <path>` plus `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET`, `ALLOWED_GITHUB_USER_ID` and `GATEWAY_TOKEN_PEPPER` in the environment | bearer token from the gateway's own authorization server ([ADR 006](docs/adr/006-own-authorization-server-and-shared-github-login.md)) | the only mode behind the reverse proxy |
+| Local development | `--insecure-dev-no-auth --dev-client <id>` | none; every request acts as one configured client | a developer machine, loopback address only |
+| Private listener | `--private-no-auth --private-client <id>` | none; every request acts as one configured client | a container on the internal network, reached through the SSH tunnel; never on the proxy |
+
+In OAuth mode the gateway publishes the Protected Resource Metadata (RFC 9728) and the authorization server metadata (RFC 8414), runs the authorization code flow with PKCE, and accepts only tokens bound to its own `/mcp` resource (RFC 8707). It has no dynamic client registration: one confidential client is created on the server with `mcp-gateway auth create-client`, its secret shown once and its redirect fixed to Claude's callback. Tokens are opaque, stored as HMAC-SHA256 digests, refreshed with rotation and a 60-second grace window, and revocable. The GitHub OAuth App is shared with the knowledge-base backend, so the gateway always sends its own callback as `redirect_uri`; the owner adds that callback as a second URL on the app ([docs/deploy.md](docs/deploy.md), section 2).
+
+```sh
+mcp-gateway auth create-client --config gateway.toml --auth-db auth.db --client claude
+mcp-gateway auth set-scopes --config gateway.toml --auth-db auth.db --client-id <id> --max-scopes training:read
+mcp-gateway auth revoke-all --auth-db auth.db
+```
 
 ## Tests
 
@@ -62,6 +80,8 @@ uv run pytest
 
 The end-to-end tests start the fictional backend and the gateway as real processes on loopback ports and connect with the MCP SDK client, in both protocol modes. They check the tool allowlist, the assertion the backend verifies, the identical answer for hidden and missing tools, and that no argument, result, resource URI, key or assertion reaches any log.
 
+The OAuth tests port the gate of the knowledge-base backend (its ADR 015, section 7, and ADR 016) to the gateway, with GitHub faked: 401 with resource metadata, wrong GitHub account, wrong or reused `state`, tokens for another resource or from another authorization server, expired tokens, refresh reuse inside and after the grace window, scope narrowing through real MCP calls, unregistered redirect URI, unknown client, no registration endpoint, revocation, the explicit GitHub `redirect_uri`, and auth logs without tokens, codes or `state`. `tests/test_deploy.py` checks the deploy layout with `scripts/check_deploy.py`.
+
 ## Documents
 
 | File | Open when |
@@ -70,6 +90,8 @@ The end-to-end tests start the fictional backend and the gateway as real process
 | [docs/adr/README.md](docs/adr/README.md) | you want to know why a decision was made |
 | [gateway.example.toml](gateway.example.toml) | you want to configure backends, public names and client allowlists |
 | [examples/fictional_backend](examples/fictional_backend/server.py) | you want to see how a backend verifies the gateway assertion |
+| [docs/deploy.md](docs/deploy.md) | you deploy the gateway, or need the owner's and Infra's tasks |
+| [docker-compose.example.yml](docker-compose.example.yml) | you want the container layout: public gateway, private listener, training backend |
 
 ## Data
 

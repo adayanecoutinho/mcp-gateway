@@ -34,3 +34,13 @@ jobs:
       - uses: DavidAnson/markdownlint-cli2-action@v24
         with:
           globs: "**/*.md"
+
+  docker-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the gateway image and check it runs as an unprivileged user
+        run: |
+          docker build -t mcp-gateway:ci .
+          test "$(docker run --rm --entrypoint id mcp-gateway:ci -u)" = "10001"
+          docker run --rm mcp-gateway:ci --help

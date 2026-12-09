@@ -25,7 +25,29 @@ from . import __version__, audit
 from .backend import BackendClient, BackendTimeout
 from .policy import ClientView
 
-ViewResolver = Callable[[ServerRequestContext[Any]], ClientView]
+ViewResolver = Callable[[ServerRequestContext[Any] | None], ClientView]
+InstructionsSource = Callable[[], str | None]
+
+
+class GatewayServer(Server):
+    """Low-level server whose instructions may depend on the current request's token.
+
+    The SDK reads `instructions` when it answers `initialize` or
+    `server/discover`, inside the request, so a per-token view can supply them.
+    """
+
+    _instructions_source: InstructionsSource | None = None
+    _static_instructions: str | None = None
+
+    @property
+    def instructions(self) -> str | None:  # type: ignore[override]
+        if self._instructions_source is not None:
+            return self._instructions_source()
+        return self._static_instructions
+
+    @instructions.setter
+    def instructions(self, value: str | None) -> None:
+        self._static_instructions = value
 
 
 def _request_id() -> str:
@@ -36,8 +58,19 @@ def _elapsed_ms(started: float) -> int:
     return int((time.monotonic() - started) * 1000)
 
 
-def build_server(resolve_view: ViewResolver, backends: dict[str, BackendClient], instructions: str) -> Server:
-    """Build the low-level SDK server whose handlers enforce the client view."""
+def build_server(resolve_view: ViewResolver, backends: dict[str, BackendClient],
+                 instructions: str | InstructionsSource) -> Server:
+    """Build the low-level SDK server whose handlers enforce the client view.
+
+    `resolve_view` raises PermissionError when the request has no usable
+    identity; the request then fails without reaching any backend.
+    """
+
+    def view_of(ctx) -> ClientView:
+        try:
+            return resolve_view(ctx)
+        except PermissionError:
+            raise MCPError(code=types.INVALID_REQUEST, message="Not authorized") from None
 
     def audit_list(view: ClientView, method: str, started: float, request_id: str) -> None:
         audit.record(event="mcp.list", client_id=view.client_id, backend=None, method=method, tool=None,
@@ -64,13 +97,13 @@ def build_server(resolve_view: ViewResolver, backends: dict[str, BackendClient],
                      outcome="denied", duration_ms=_elapsed_ms(started), request_id=_request_id())
 
     async def list_tools(ctx, params) -> types.ListToolsResult:
-        started, view = time.monotonic(), resolve_view(ctx)
+        started, view = time.monotonic(), view_of(ctx)
         result = types.ListToolsResult(tools=view.tools())
         audit_list(view, "tools/list", started, _request_id())
         return result
 
     async def call_tool(ctx, params: types.CallToolRequestParams) -> types.CallToolResult:
-        started, view = time.monotonic(), resolve_view(ctx)
+        started, view = time.monotonic(), view_of(ctx)
         route = view.tool(params.name)
         if route is None:
             # Same answer whether the tool is off the allowlist or does not exist (ADR 002).
@@ -86,13 +119,13 @@ def build_server(resolve_view: ViewResolver, backends: dict[str, BackendClient],
         )
 
     async def list_prompts(ctx, params) -> types.ListPromptsResult:
-        started, view = time.monotonic(), resolve_view(ctx)
+        started, view = time.monotonic(), view_of(ctx)
         result = types.ListPromptsResult(prompts=view.prompts())
         audit_list(view, "prompts/list", started, _request_id())
         return result
 
     async def get_prompt(ctx, params: types.GetPromptRequestParams) -> types.GetPromptResult:
-        started, view = time.monotonic(), resolve_view(ctx)
+        started, view = time.monotonic(), view_of(ctx)
         route = view.prompt(params.name)
         if route is None:
             known = view.catalog.prompts.get(params.name)
@@ -107,19 +140,19 @@ def build_server(resolve_view: ViewResolver, backends: dict[str, BackendClient],
         )
 
     async def list_resources(ctx, params) -> types.ListResourcesResult:
-        started, view = time.monotonic(), resolve_view(ctx)
+        started, view = time.monotonic(), view_of(ctx)
         result = types.ListResourcesResult(resources=view.resources())
         audit_list(view, "resources/list", started, _request_id())
         return result
 
     async def list_resource_templates(ctx, params) -> types.ListResourceTemplatesResult:
-        started, view = time.monotonic(), resolve_view(ctx)
+        started, view = time.monotonic(), view_of(ctx)
         result = types.ListResourceTemplatesResult(resource_templates=view.resource_templates())
         audit_list(view, "resources/templates/list", started, _request_id())
         return result
 
     async def read_resource(ctx, params: types.ReadResourceRequestParams) -> types.ReadResourceResult:
-        started, view = time.monotonic(), resolve_view(ctx)
+        started, view = time.monotonic(), view_of(ctx)
         uri = str(params.uri)
         backend = view.resource_backend(uri)
         if backend is None:
@@ -132,10 +165,10 @@ def build_server(resolve_view: ViewResolver, backends: dict[str, BackendClient],
                                                   scopes=view.scopes_for(backend), request_id=rid),
         )
 
-    return Server(
+    server = GatewayServer(
         "mcp-gateway",
         version=__version__,
-        instructions=instructions,
+        instructions=instructions if isinstance(instructions, str) else None,
         on_list_tools=list_tools,
         on_call_tool=call_tool,
         on_list_prompts=list_prompts,
@@ -144,18 +177,29 @@ def build_server(resolve_view: ViewResolver, backends: dict[str, BackendClient],
         on_list_resource_templates=list_resource_templates,
         on_read_resource=read_resource,
     )
+    if not isinstance(instructions, str):
+        server._instructions_source = instructions
+    return server
 
 
 async def health(_: Request) -> JSONResponse:
     return JSONResponse({"status": "ok"})
 
 
-def build_app(server: Server, *, host: str, port: int) -> Starlette:
-    """Streamable HTTP at /mcp (stateless, JSON responses) and /health."""
+def build_app(server: Server, *, host: str, port: int, allowed_hosts: list[str] | None = None,
+              allowed_origins: list[str] | None = None, auth_kwargs: dict | None = None,
+              extra_routes: list[Route] | None = None) -> Starlette:
+    """Streamable HTTP at /mcp (stateless, JSON responses) and /health.
+
+    DNS rebinding protection stays on: only the listed Host and Origin values
+    reach /mcp. In OAuth mode, `auth_kwargs` protects /mcp with bearer tokens
+    and adds the authorization server endpoints and metadata.
+    """
     security = TransportSecuritySettings(
         enable_dns_rebinding_protection=True,
-        allowed_hosts=[f"{host}:{port}", f"127.0.0.1:{port}", f"localhost:{port}"],
-        allowed_origins=[f"http://{host}:{port}", f"http://127.0.0.1:{port}", f"http://localhost:{port}"],
+        allowed_hosts=[f"{host}:{port}", f"127.0.0.1:{port}", f"localhost:{port}", *(allowed_hosts or [])],
+        allowed_origins=[f"http://{host}:{port}", f"http://127.0.0.1:{port}", f"http://localhost:{port}",
+                         *(allowed_origins or [])],
     )
     return server.streamable_http_app(
         streamable_http_path="/mcp",
@@ -163,5 +207,6 @@ def build_app(server: Server, *, host: str, port: int) -> Starlette:
         json_response=True,
         transport_security=security,
         host=host,
-        custom_starlette_routes=[Route("/health", health, methods=["GET"])],
+        custom_starlette_routes=[Route("/health", health, methods=["GET"]), *(extra_routes or [])],
+        **(auth_kwargs or {}),
     )

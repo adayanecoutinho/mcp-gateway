@@ -2,8 +2,8 @@
 
 > **Partly implemented.** Decisions are in [docs/adr](docs/adr/README.md).
 >
-> - **Implemented:** MCP edge, policy, router, backend clients with the signed assertion, audit, `/health`, and a local development mode without authentication that every request uses as one configured client.
-> - **Not yet:** the authorization server. Until it exists, the gateway starts only with `--insecure-dev-no-auth` on a loopback address.
+> - **Implemented:** authorization server, MCP edge, policy, router, backend clients with the signed assertion, audit, `/health`, a local development mode and a private listener without authentication.
+> - **Not yet:** the deploy ([docs/deploy.md](docs/deploy.md)) and a second backend.
 
 ## Components
 
@@ -28,14 +28,17 @@
 | `src/mcp_gateway/assertion.py` | the `X-Gateway-Assertion` format |
 | `src/mcp_gateway/audit.py` | audit line |
 | `src/mcp_gateway/server.py` | MCP edge on the SDK low-level server, `/mcp` and `/health` |
-| `src/mcp_gateway/cli.py` | start-up checks and the development mode |
+| `src/mcp_gateway/cli.py` | start-up checks and the three modes: OAuth, local development, private listener |
+| `src/mcp_gateway/auth/` | authorization server copied from the knowledge-base backend: provider, GitHub exchange, `auth.db` store, consent pages, middlewares, `auth` commands |
+| `src/mcp_gateway/auth/app.py` | wiring into the SDK server, and the per-request client view from the token |
+| `scripts/check_deploy.py` | deploy check: only the gateway is routed, the private listener stays private |
 | `examples/fictional_backend/` | a fictional backend that verifies the assertion with the standard library |
 
 ## Flow of one tool call
 
 1. The client calls `tools/call` with a public name, for example `training_session_summary`, and its bearer token.
-2. The MCP edge validates the token: lookup of the opaque token's digest, expiry and binding to the gateway resource. (Not yet implemented: in development mode every request acts as the client named by `--dev-client`.)
-3. Policy checks that the public name is on the client allowlist and that the token holds the backend scope. If not, the answer is "unknown tool", the same as for a tool that does not exist.
+2. The MCP edge validates the token: lookup of the opaque token's digest, expiry and binding to the gateway resource. The token's client points to a configuration profile (`[clients.<name>]`). The effective scopes are the token scopes, narrowed by the client's maximum in `auth.db` and by the profile. (Without authentication, in the development mode or the private listener, every request acts as one configured profile.)
+3. Policy checks that the public name is on the profile allowlist and that the effective scopes hold the backend scope. If not, the answer is "unknown tool", the same as for a tool that does not exist.
 4. The router resolves the public name to the backend and its original tool name.
 5. The backend client opens one Streamable HTTP request to the backend on the internal network, with a fresh `X-Gateway-Assertion` for that backend, method and tool.
 6. The backend checks the assertion and the scope again, runs the tool and answers.
@@ -53,6 +56,7 @@ Listing (`tools/list`, `resources/list`, `prompts/list`) follows steps 1 to 3, t
 
 ## Deployment shape
 
+- A second gateway container, the private listener, runs without OAuth on the internal network for tests through the SSH tunnel. It never has a proxy route; `scripts/check_deploy.py` checks that.
 - The gateway is the only container with a public route, on its own subdomain (`gateway.example.invalid` in examples; the real host lives in configuration), on port 443.
 - Backends have no published port and no proxy route. They share an internal network with the gateway only.
 - Secrets (GitHub client secret, allowed user id, token pepper, one assertion key per backend) live in the server environment, never in Git.

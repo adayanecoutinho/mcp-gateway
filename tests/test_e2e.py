@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import secrets
 import subprocess
 import sys
 import urllib.error
@@ -129,11 +130,11 @@ def test_name_collision_refuses_to_start(tmp_path):
         gateway.stop()
 
 
-def test_refuses_to_start_without_dev_flag(tmp_path):
+def test_refuses_to_start_without_a_mode(tmp_path):
     gateway, _ = run_gateway(tmp_path, config_text(18999), new_key())
     try:
         assert gateway.popen.wait(timeout=30) == 2
-        assert "OAuth is not implemented" in gateway.output()
+        assert "choose one mode" in gateway.output()
     finally:
         gateway.stop()
 
@@ -156,3 +157,44 @@ def test_refuses_to_start_without_backend_key(tmp_path):
         assert "GATEWAY_KEY_TRAINING" in gateway.output()
     finally:
         gateway.stop()
+
+
+async def test_private_listener_serves_without_token(tmp_path):
+    key = new_key()
+    backend, backend_port = start_backend(tmp_path, key)
+    gateway, port = run_gateway(tmp_path, config_text(backend_port), key, "--private-no-auth",
+                                "--private-client", "local-dev", "--host", "0.0.0.0")
+    try:
+        wait_for_health(port, gateway)
+        async with Client(f"http://127.0.0.1:{port}/mcp") as client:
+            assert {tool.name for tool in (await client.list_tools()).tools} == ALLOWED
+        assert "--private-no-auth: no authentication" in gateway.output()
+    finally:
+        gateway.stop()
+        backend.stop()
+
+
+def test_oauth_mode_starts_refuses_anonymous_calls_and_hides_request_logs(tmp_path):
+    key = new_key()
+    backend, backend_port = start_backend(tmp_path, key)
+    env_extra = {"GITHUB_CLIENT_ID": "example-client-id", "GITHUB_CLIENT_SECRET": secrets.token_urlsafe(16),
+                 "ALLOWED_GITHUB_USER_ID": "10000001", "GATEWAY_TOKEN_PEPPER": secrets.token_urlsafe(32)}
+    gateway, port = run_gateway(tmp_path, config_text(backend_port), key, "--public-url",
+                                "https://gateway.example.invalid", "--auth-db", str(tmp_path / "auth" / "auth.db"),
+                                env_extra=env_extra)
+    try:
+        wait_for_health(port, gateway)
+        request = urllib.request.Request(f"http://127.0.0.1:{port}/mcp", data=b"{}", method="POST",
+                                         headers={"Content-Type": "application/json"})
+        with pytest.raises(urllib.error.HTTPError) as refused:
+            urllib.request.urlopen(request, timeout=5)
+        assert refused.value.code == 401
+        assert "resource_metadata=" in refused.value.headers["WWW-Authenticate"]
+    finally:
+        gateway.stop()
+        backend.stop()
+    logs = gateway.out_path.read_text("utf-8", "replace") + gateway.err_path.read_text("utf-8", "replace")
+    assert "WARNING" not in logs  # no development warning in OAuth mode
+    for leak in ("POST /mcp", "GET /health", "HTTP/1.1", env_extra["GATEWAY_TOKEN_PEPPER"],
+                 env_extra["GITHUB_CLIENT_SECRET"]):
+        assert leak not in logs

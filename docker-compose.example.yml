@@ -1,0 +1,89 @@
+# Example only. Hosts are fictional and secrets are never written here: every
+# secret comes from the server environment through ${...}. See docs/deploy.md.
+#
+# - mcp-gateway: the only service with proxy labels; OAuth mode (ADR 006).
+# - mcp-gateway-private: no OAuth, for tests through the SSH tunnel; no labels,
+#   no proxy network, its port bound to the server's loopback only.
+# - treino-mcp-http: the training backend over internal HTTP (its ADR 0012);
+#   no port, no labels, internal network only.
+# Check with: python scripts/check_deploy.py --stage public docker-compose.yml
+
+services:
+  mcp-gateway:
+    image: mcp-gateway:local
+    command:
+      - --config
+      - /etc/mcp-gateway/gateway.toml
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8080"
+      - --public-url
+      - https://gateway.example.invalid
+      - --auth-db
+      - /data/auth/auth.db
+    environment:
+      GITHUB_CLIENT_ID: ${GITHUB_CLIENT_ID:?}
+      GITHUB_CLIENT_SECRET: ${GITHUB_CLIENT_SECRET:?}
+      ALLOWED_GITHUB_USER_ID: ${ALLOWED_GITHUB_USER_ID:?}
+      GATEWAY_TOKEN_PEPPER: ${GATEWAY_TOKEN_PEPPER:?}
+      GATEWAY_KEY_TRAINING: ${GATEWAY_KEY_TRAINING:?}
+    volumes:
+      # New named volume: inherits owner 10001 and mode 700 from the image.
+      - gateway-auth:/data/auth
+      - ./gateway.toml:/etc/mcp-gateway/gateway.toml:ro
+    networks:
+      - proxy
+      - mcp-internal
+    labels:
+      - traefik.enable=true
+      - traefik.docker.network=proxy
+      - traefik.http.routers.mcp-gateway.rule=Host(`gateway.example.invalid`)
+      - traefik.http.routers.mcp-gateway.tls=true
+      - traefik.http.services.mcp-gateway.loadbalancer.server.port=8080
+    restart: unless-stopped
+
+  mcp-gateway-private:
+    image: mcp-gateway:local
+    command:
+      - --config
+      - /etc/mcp-gateway/gateway.toml
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8080"
+      - --private-no-auth
+      - --private-client
+      - claude
+    environment:
+      GATEWAY_KEY_TRAINING: ${GATEWAY_KEY_TRAINING:?}
+    volumes:
+      - ./gateway.toml:/etc/mcp-gateway/gateway.toml:ro
+    ports:
+      # Server loopback only; reached with ssh -L <local>:127.0.0.1:18080.
+      - 127.0.0.1:18080:8080
+    networks:
+      - mcp-internal
+    restart: unless-stopped
+
+  treino-mcp-http:
+    image: training-tracker:local
+    command: ["treino", "mcp", "--http"]
+    environment:
+      TREINO_GATEWAY_HMAC_KEY: ${GATEWAY_KEY_TRAINING:?}
+      TREINO_MCP_HTTP_HOST: 0.0.0.0
+      TREINO_MCP_HTTP_PORT: "8000"
+      TREINO_MCP_ALLOWED_HOSTS: treino-mcp-http:8000
+      # Database role and notes mount as in the training backend's own deploy docs.
+    networks:
+      - mcp-internal
+    restart: unless-stopped
+
+volumes:
+  gateway-auth:
+
+networks:
+  proxy:
+    external: true
+  # Shared only by the gateway services and the backends. Not the proxy network.
+  mcp-internal:

@@ -1,7 +1,8 @@
 # 006. Own authorization server, reusing the knowledge-base backend's GitHub OAuth App for login
 
-- **Status:** Proposed
+- **Status:** Proposed, amended
 - **Date:** 2026-12-09
+- **Amended:** 2026-12-09, implementation details (see the last section)
 
 ## Context
 
@@ -38,3 +39,15 @@ The owner decided (2026-12-09) to reuse that backend's GitHub OAuth App for the 
 - Adding the second callback URL is a change in the OAuth App settings. The owner makes it, before the first end-to-end login test.
 - The owner should check whether wildcard matching is enabled on the existing callback and disable it if nothing needs it.
 - Security fixes in the copied OAuth code must be applied in both repositories until the knowledge-base backend moves behind the gateway and its own OAuth is removed in a later ADR.
+
+## Amendment: details fixed by the implementation
+
+The authorization server in `src/mcp_gateway/auth/` filled gaps this ADR left open:
+
+- **Client and profile.** The OAuth client id is random and lives in `auth.db`; the tool allowlist lives in the gateway configuration. `mcp-gateway auth create-client --client <name>` links the client to the `[clients.<name>]` profile. Its maximum scopes must fit inside the profile. On each request, the effective scopes are the token scopes ∩ the client's maximum in `auth.db` ∩ the profile, so lowering a maximum also narrows tokens already issued.
+- **Names in logs and assertions.** The audit line and the backend assertion carry the profile name, never the OAuth client id. Auth events carry only an event name and an outcome.
+- **Own pepper name.** The pepper is `GATEWAY_TOKEN_PEPPER`, at least 32 characters, so it cannot be mistaken for the knowledge-base backend's pepper. The GitHub variables keep that backend's names, because their values are the same.
+- **Consent.** The page lists backends and their scopes from the configuration, all unticked. A write scope without its read scope is refused at consent, not only on the command line. When the authorization request has no `scope` parameter, the page offers the client's maximum.
+- **Resource metadata** is published at `/.well-known/oauth-protected-resource/mcp` and also at the root path.
+- **Private listener.** A third start mode, `--private-no-auth --private-client <name>`, runs without OAuth for tests through the SSH tunnel, like the knowledge-base backend's private container. It may bind a non-loopback address, which the development mode never does, so the two are separate flags. It refuses to start together with any OAuth setting or with the development mode, and the deploy check (`scripts/check_deploy.py`) fails if it has proxy labels, joins the proxy network, or publishes a port beyond the server's loopback.
+- **Per-token instructions.** The server instructions are composed for the current token's profile and scopes, so a backend the token cannot see is not described to it.
