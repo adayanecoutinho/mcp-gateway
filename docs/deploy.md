@@ -36,6 +36,7 @@ Build the image from this repository: `docker build -t mcp-gateway:<version> .`.
 | `treino-mcp-http` | `treino mcp --http` (training backend, its ADR 0012) | `mcp-internal` | none | never |
 
 - Both gateway services read the same configuration file, mounted read-only at `/etc/mcp-gateway/gateway.toml`. Start from [gateway.example.toml](../gateway.example.toml) and set the backend URL to `http://treino-mcp-http:8000/mcp`.
+- The OAuth service `mcp-gateway` must be defined in the compose file from step 5 on, even if it is not started. `check_deploy.py` reports `missing service` otherwise. Another name needs `--public-service`.
 - The image runs as uid 10001 (`gateway`), never as root. Both gateway services also run with a read-only root file system (`tmpfs` on `/tmp`), `cap_drop: [ALL]` and `no-new-privileges`.
 - `mcp-gateway-private` is in the compose profile `private`, with `restart: "no"`: a plain `docker compose up -d` never starts it (section 7).
 - `mcp-gateway` needs outbound HTTPS to `github.com` and `api.github.com` for the login. The backends need no route to the internet from the gateway.
@@ -52,7 +53,7 @@ Build the image from this repository: `docker build -t mcp-gateway:<version> .`.
 
 ## 5. Environment (Infra)
 
-Names only. Values go into the server environment (Coolify secrets), never into Git or the compose file.
+Names only. Values go into the platform's secret store, or an env file owned by root with mode 600 referenced by `env_file`, never committed and never written in the compose file.
 
 | Variable | Service | Content |
 |---|---|---|
@@ -79,9 +80,9 @@ The gateway refuses to start when an OAuth setting is missing or malformed, and 
 ## 7. Step 5: private test through the SSH tunnel (Infra)
 
 1. Deploy with **no proxy labels** on any service.
-2. Run the deploy check for this stage: `python scripts/check_deploy.py --stage private-only docker-compose.yml` (or pipe `docker compose config --format json` into `python scripts/check_deploy.py --stage private-only -`, which needs no PyYAML). If the platform names the proxy network otherwise, add `--proxy-network <name>` (repeatable; default `proxy` and `coolify`); if the gateway service has another name, `--public-service <name>`.
+2. Run the deploy check for this stage: `python scripts/check_deploy.py --stage private-only docker-compose.yml` (or pipe `docker compose config --format json` into `python scripts/check_deploy.py --stage private-only -`, which needs no PyYAML). If the platform names the proxy network otherwise, add `--proxy-network <name>` (repeatable; default `proxy` and `coolify`). The OAuth service `mcp-gateway` must be defined in that compose file from step 5 on, even if it is not started, because the check reports `missing service` otherwise. Another name needs `--public-service`.
 3. Start the private listener only for the test: `docker compose --profile private up -d mcp-gateway-private`. Then check what really runs, including labels and networks the platform adds: `docker inspect $(docker ps -q) > inspect.json && python scripts/check_deploy.py --inspect --stage private-only inspect.json` (it reads variable names, never values).
-4. From the owner's machine: `ssh -L 18080:127.0.0.1:18080 <server>`, then point an MCP client at `http://127.0.0.1:18080/mcp` with the header `Authorization: Bearer <GATEWAY_PRIVATE_TOKEN>`. Without it every path but `/health` answers 401. Every request acts as the `claude` profile. This exercises the configuration, the routing, the assertion to the real training backend and the audit log.
+4. From the owner's machine: `ssh -L 18080:127.0.0.1:18080 <server>`, then point an MCP client at `http://127.0.0.1:18080/mcp` with the header `Authorization: Bearer <GATEWAY_PRIVATE_TOKEN>`. When a tunnel from the owner's machine is not used, run the same checks on the server itself, with `curl` or an MCP client against `http://127.0.0.1:18080/mcp` and that bearer header. Without it every path but `/health` answers 401. Every request acts as the `claude` profile. This exercises the configuration, the routing, the assertion to the real training backend and the audit log.
 5. Stop it after the test: `docker compose --profile private stop mcp-gateway-private`.
 6. Check the logs with fictional calls: one JSON audit line per request, with no argument, result, resource URI, token or assertion (ADR 003).
 7. The OAuth login cannot run end to end yet, because GitHub must reach the public callback. `mcp-gateway` can still start in OAuth mode without labels: its `/health` answers, and `POST /mcp` without a token answers 401.
@@ -114,7 +115,7 @@ mcp-gateway auth create-client --config /etc/mcp-gateway/gateway.toml \
 
 ## 10. Operations
 
-- **Rate limit:** 60 requests per minute. On `/token` and `/revoke` the bucket is the client's own only when the request carries its right secret; all other requests share one bucket, so a flood cannot block Claude's refresh. On `/authorize`, the GitHub callback and the consent page the bucket is the client address, read from `X-Forwarded-For` only when the peer is in `--forwarded-allow-ips`. `/token` and `/revoke` take only urlencoded bodies up to 16 KiB.
+- **Rate limit:** 60 requests per minute. On `/token` and `/revoke` the bucket is the client's own only when the request carries its right secret; all other requests share one bucket, so a flood cannot block Claude's refresh. On `/authorize`, the GitHub callback and the consent page the bucket is the client address, read from `X-Forwarded-For` only when the peer is in `--forwarded-allow-ips`. `--forwarded-allow-ips` should be as narrow as the platform allows (ideally only the proxy's address), because any container on a trusted network can choose its own rate-limit bucket on `/authorize`. `/token` and `/revoke` take only urlencoded bodies up to 16 KiB.
 - **Logs:** audit lines on stdout (ADR 003); auth events on stderr as `<UTC time> <event> <result>`, for example `auth.login.denied denied`. No request log from uvicorn.
 - **Rotating the GitHub client secret** affects the gateway and the knowledge-base backend at once (shared OAuth App): change both environments in the same window.
 - **Security fixes in the copied OAuth code** (`src/mcp_gateway/auth/`) must also go to the knowledge-base backend, until it moves behind the gateway and drops its own OAuth.
