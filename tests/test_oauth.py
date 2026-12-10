@@ -31,7 +31,15 @@ from conftest import config_text, new_key, start_backend
 from mcp_gateway.auth.cli import run_auth_command
 from mcp_gateway.auth.config import load_auth_config, missing_auth_settings
 from mcp_gateway.auth.github import FakeGitHubIdentity, HttpxGitHubIdentity
-from mcp_gateway.auth.logging import LOGIN_DENIED, LOGIN_OK, LOGGER_NAME, configure_auth_logging
+from mcp_gateway.auth.logging import (
+    AUTHORIZE_DENIED,
+    AUTHORIZE_SCOPE_NARROWED,
+    CLIENT_UNKNOWN,
+    LOGIN_DENIED,
+    LOGIN_OK,
+    LOGGER_NAME,
+    configure_auth_logging,
+)
 from mcp_gateway.auth.pages import safe_form_action_origin
 from mcp_gateway.auth.security import digest, new_token
 from mcp_gateway.auth.store import REUSE_GRACE_SECONDS, AuthStore, TokenRow
@@ -295,13 +303,16 @@ async def test_wrong_expired_or_reused_state_is_refused(gw):
     assert reused.status_code == 403
 
 
-async def test_authorize_for_another_resource_is_refused(gw):
+async def test_authorize_for_another_resource_is_refused(gw, auth_logs):
     client_id, _ = register_client(gw)
     _, challenge = pkce()
     response = await authorize(gw, client_id, challenge, resource=OTHER_RESOURCE)
     assert response.status_code in (302, 303)
     assert parse_qs(urlparse(response.headers["location"]).query)["error"] == ["invalid_target"]
     assert gw.github.redirect_uris == []
+    blob = auth_logs.getvalue()
+    assert f"{AUTHORIZE_DENIED} invalid_target" in blob
+    assert "brain.example.invalid" not in blob and client_id not in blob
 
 
 async def test_token_for_another_resource_is_refused(gw):
@@ -427,27 +438,92 @@ async def test_calls_reach_the_backend_with_the_token_scopes(gw):
                 await client.call_tool("training_weekly_cardio", {})
 
 
-async def test_redirect_uri_other_than_registered_is_refused(gw):
+async def test_redirect_uri_other_than_registered_is_refused(gw, auth_logs):
     client_id, _ = register_client(gw)
     _, challenge = pkce()
     response = await authorize(gw, client_id, challenge, redirect_uri="https://attacker.example.invalid/callback")
     assert response.status_code == 400
     assert "attacker" not in (response.headers.get("location") or "")
+    blob = auth_logs.getvalue()
+    assert blob.count(f"{AUTHORIZE_DENIED} invalid_request") == 1
+    assert "attacker.example.invalid" not in blob and client_id not in blob
 
 
-async def test_unknown_client_id_is_refused(gw):
+async def test_unknown_client_id_is_refused(gw, auth_logs):
     _, challenge = pkce()
     assert (await authorize(gw, "does-not-exist", challenge)).status_code == 400
+    blob = auth_logs.getvalue()
+    assert f"{CLIENT_UNKNOWN} denied" in blob
+    assert "does-not-exist" not in blob
 
 
-async def test_scope_beyond_client_maximum_is_refused(gw):
+async def test_request_wider_than_the_client_maximum_is_narrowed(gw, auth_logs):
+    """A client that asks for the whole vocabulary is granted its own maximum."""
+    client_id, secret = register_client(gw, scopes=("training:read",))
+    verifier, challenge = pkce()
+    response = await authorize(gw, client_id, challenge, scopes="training:read training:write")
+    assert response.status_code in (302, 303), response.text
+    query = parse_qs(urlparse(response.headers["location"]).query)
+    assert "error" not in query
+    state = query["state"][0]
+    page = await gw.http.get("/oauth/github/callback", params={"state": state, "code": "gh-code-1"})
+    assert page.status_code == 200, page.text
+    assert page.text.count('type="checkbox"') == 1
+    assert 'value="training:read"' in page.text and 'value="training:write"' not in page.text
+    pending = gw.store.get_pending_by_state(state)
+    assert pending is not None and pending.scopes == ["training:read"]
+    granted = await form_post(gw.http, f"/oauth/consent?request={pending.id}",
+                              [("csrf", pending.consent_csrf), ("scope", "training:read")])
+    assert granted.status_code in (302, 303), granted.text
+    code = parse_qs(urlparse(granted.headers["location"]).query)["code"][0]
+    token = await form_post(gw.http, "/token", {
+        "grant_type": "authorization_code", "code": code, "redirect_uri": REDIRECT,
+        "client_id": client_id, "client_secret": secret, "code_verifier": verifier,
+    })
+    assert token.status_code == 200, token.text
+    assert token.json()["scope"] == "training:read"
+    lines = [line for line in auth_logs.getvalue().splitlines() if line]
+    assert all(AUTH_LINE.fullmatch(line) for line in lines), lines
+    assert any(line.endswith(f"{AUTHORIZE_SCOPE_NARROWED} ok") for line in lines)
+    blob = auth_logs.getvalue()
+    for hidden in (client_id, secret, state, "training:read", "training:write", "client-state", code):
+        assert hidden not in blob
+
+
+async def test_request_within_the_client_maximum_is_not_logged_as_narrowed(gw, auth_logs):
     client_id, _ = register_client(gw, scopes=("training:read",))
     _, challenge = pkce()
-    response = await authorize(gw, client_id, challenge, scopes="training:read training:write")
+    response = await authorize(gw, client_id, challenge, scopes="training:read")
+    assert response.status_code in (302, 303), response.text
+    assert "error" not in parse_qs(urlparse(response.headers["location"]).query)
+    assert AUTHORIZE_SCOPE_NARROWED not in auth_logs.getvalue()
+
+
+async def test_scope_outside_the_client_maximum_is_refused(gw, auth_logs):
+    client_id, _ = register_client(gw, scopes=("training:read",))
+    _, challenge = pkce()
+    response = await authorize(gw, client_id, challenge, scopes="training:write")
     assert parse_qs(urlparse(response.headers["location"]).query)["error"] == ["invalid_scope"]
+    assert gw.github.redirect_uris == []
+    blob = auth_logs.getvalue()
+    assert f"{AUTHORIZE_DENIED} invalid_scope" in blob
+    assert "training:write" not in blob and client_id not in blob
 
 
-async def test_missing_scope_parameter_offers_the_client_maximum_unticked(gw):
+async def test_unknown_scope_is_refused(gw, auth_logs):
+    client_id, _ = register_client(gw, scopes=("training:read", "training:write"))
+    _, challenge = pkce()
+    response = await authorize(gw, client_id, challenge, scopes="not-a-scope")
+    assert parse_qs(urlparse(response.headers["location"]).query)["error"] == ["invalid_scope"]
+    mixed = await authorize(gw, client_id, challenge, scopes="training:read not-a-scope")
+    assert parse_qs(urlparse(mixed.headers["location"]).query)["error"] == ["invalid_scope"]
+    assert gw.github.redirect_uris == []
+    blob = auth_logs.getvalue()
+    assert f"{AUTHORIZE_DENIED} invalid_scope" in blob
+    assert "not-a-scope" not in blob and "training:read" not in blob and client_id not in blob
+
+
+async def test_missing_scope_parameter_offers_the_client_maximum_unticked(gw, auth_logs):
     client_id, _ = register_client(gw)
     _, challenge = pkce()
     response = await authorize(gw, client_id, challenge, scopes=None)
@@ -455,6 +531,7 @@ async def test_missing_scope_parameter_offers_the_client_maximum_unticked(gw):
     page = await gw.http.get("/oauth/github/callback", params={"state": state, "code": "c"})
     assert page.status_code == 200
     assert page.text.count('type="checkbox"') == 2 and "checked" not in page.text
+    assert AUTHORIZE_SCOPE_NARROWED not in auth_logs.getvalue()
 
 
 async def test_consent_page_lists_backends_and_scopes(gw):
