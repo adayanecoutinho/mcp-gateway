@@ -10,3 +10,4 @@ Each ADR records one decision: the context, what was decided, the alternatives c
 | [004](004-backend-namespacing.md) | Backend namespacing: public names, routed resources, merged instructions | Proposed |
 | [005](005-identity-assertion-to-backends.md) | Identity to the backend: a short HMAC assertion, never the client token | Proposed, amended |
 | [006](006-own-authorization-server-and-shared-github-login.md) | Own authorization server, reusing an existing GitHub OAuth App for login | Proposed, amended |
+| [007](007-per-tool-scope-lists.md) | Per-tool any-of scope lists, so one backend can require different scopes | Proposed |

@@ -2,6 +2,7 @@
 
 - **Status:** Proposed
 - **Date:** 2026-12-09
+- **See also:** [ADR 007](007-per-tool-scope-lists.md) for per-tool any-of lists. This decision's vocabulary, write-needs-read grant, allowlist and double check stay as they are.
 
 ## Context
 

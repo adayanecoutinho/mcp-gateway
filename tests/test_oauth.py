@@ -22,12 +22,14 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlparse
 
 import httpx2
+import mcp_types as types
 import pytest
 from mcp import Client
 from mcp.client.streamable_http import streamable_http_client
 from mcp.shared.exceptions import MCPError
 
 from conftest import config_text, new_key, start_backend
+from mcp_gateway.backend import BackendClient, BackendSnapshot
 from mcp_gateway.auth.cli import run_auth_command
 from mcp_gateway.auth.config import load_auth_config, missing_auth_settings
 from mcp_gateway.auth.github import FakeGitHubIdentity, HttpxGitHubIdentity
@@ -64,6 +66,32 @@ tools = ["training_session_summary", "training_exercise_progression", "training_
 prompts = ["training_weekly_review"]
 """
 
+# Vocabulary of both backends. The brain process is not started: discovery is stubbed.
+# The claude maximum is training:read plus the two brain read scopes.
+BRAIN_AND_CLAUDE = """
+[backends.brain]
+url = "http://brain.internal.example.invalid/mcp"
+prefix = "brain"
+key_env = "GATEWAY_KEY_BRAIN"
+scopes = ["brain:training:read", "brain:health:read", "brain:training:write", "brain:health:write"]
+default_tool_scopes = ["brain:training:read", "brain:health:read"]
+tools = ["search", "read_entry", "open_items"]
+prompts = []
+
+[clients.claude]
+scopes = ["training:read", "brain:training:read", "brain:health:read"]
+tools = ["training_session_summary", "training_exercise_progression", "training_constraints",
+         "training_cycle_state", "brain_search", "brain_read_entry", "brain_open_items"]
+prompts = ["training_weekly_review"]
+"""
+
+EVERY_SCOPE = " ".join([
+    "training:read", "training:write",
+    "brain:training:read", "brain:health:read",
+    "brain:training:write", "brain:health:write",
+])
+CLAUDE_READ_SCOPES = ["training:read", "brain:training:read", "brain:health:read"]
+
 
 @pytest.fixture(scope="module")
 def backend(tmp_path_factory):
@@ -97,13 +125,14 @@ class Gateway:
 
 
 @asynccontextmanager
-async def running_gateway(tmp_path, monkeypatch, backend, *, user_id: int = ALLOWED_ID):
+async def running_gateway(tmp_path, monkeypatch, backend, *, user_id: int = ALLOWED_ID,
+                          config_suffix: str = PROFILE, extra_env: dict[str, str] | None = None):
     key, port = backend
     pepper = secrets.token_urlsafe(32)
-    for name, value in {**oauth_env(pepper), "GATEWAY_KEY_TRAINING": key}.items():
+    for name, value in {**oauth_env(pepper), "GATEWAY_KEY_TRAINING": key, **(extra_env or {})}.items():
         monkeypatch.setenv(name, value)
     config_path = tmp_path / "gateway.toml"
-    config_path.write_text(config_text(port) + PROFILE, "utf-8")
+    config_path.write_text(config_text(port) + config_suffix, "utf-8")
     auth_db = tmp_path / "auth" / "auth.db"
     github = FakeGitHubIdentity(user_id)
     args = parse_args(["--config", str(config_path), "--public-url", PUBLIC_URL, "--auth-db", str(auth_db),
@@ -488,6 +517,68 @@ async def test_request_wider_than_the_client_maximum_is_narrowed(gw, auth_logs):
     blob = auth_logs.getvalue()
     for hidden in (client_id, secret, state, "training:read", "training:write", "client-state", code):
         assert hidden not in blob
+
+
+async def test_claude_request_for_every_scope_narrows_to_training_and_brain_reads(
+    tmp_path, monkeypatch, backend, auth_logs,
+):
+    """Claude asks for every scope in scopes_supported. The client's maximum wins.
+
+    The maximum here is training:read plus the two brain read scopes. Write scopes
+    of either backend are known, requested, and not granted. The brain URL is
+    fictional: only training discovery hits the real process.
+    """
+    original = BackendClient.discover
+
+    async def discover(self, request_id: str):
+        if self.config.name != "brain":
+            return await original(self, request_id)
+        tools = [
+            types.Tool(name=name, description="fictional", input_schema={"type": "object"})
+            for name in ("search", "read_entry", "open_items")
+        ]
+        return BackendSnapshot(instructions="Fictional brain records.", tools=tools)
+
+    monkeypatch.setattr(BackendClient, "discover", discover)
+    async with running_gateway(
+        tmp_path, monkeypatch, backend, config_suffix=BRAIN_AND_CLAUDE,
+        extra_env={"GATEWAY_KEY_BRAIN": new_key()},
+    ) as gw:
+        metadata = (await gw.http.get("/.well-known/oauth-authorization-server")).json()
+        assert set(metadata["scopes_supported"]) == set(EVERY_SCOPE.split())
+        client_id, secret = register_client(gw, scopes=tuple(CLAUDE_READ_SCOPES))
+        verifier, challenge = pkce()
+        response = await authorize(gw, client_id, challenge, scopes=EVERY_SCOPE)
+        assert response.status_code in (302, 303), response.text
+        query = parse_qs(urlparse(response.headers["location"]).query)
+        assert "error" not in query
+        state = query["state"][0]
+        page = await gw.http.get("/oauth/github/callback", params={"state": state, "code": "gh-code-1"})
+        assert page.status_code == 200, page.text
+        assert page.text.count('type="checkbox"') == 3
+        for granted_scope in CLAUDE_READ_SCOPES:
+            assert f'value="{granted_scope}"' in page.text
+        for refused in ("training:write", "brain:training:write", "brain:health:write"):
+            assert f'value="{refused}"' not in page.text
+        pending = gw.store.get_pending_by_state(state)
+        assert pending is not None and pending.scopes == CLAUDE_READ_SCOPES
+        granted = await form_post(gw.http, f"/oauth/consent?request={pending.id}",
+                                  [("csrf", pending.consent_csrf)]
+                                  + [("scope", scope) for scope in CLAUDE_READ_SCOPES])
+        assert granted.status_code in (302, 303), granted.text
+        code = parse_qs(urlparse(granted.headers["location"]).query)["code"][0]
+        token = await form_post(gw.http, "/token", {
+            "grant_type": "authorization_code", "code": code, "redirect_uri": REDIRECT,
+            "client_id": client_id, "client_secret": secret, "code_verifier": verifier,
+        })
+        assert token.status_code == 200, token.text
+        assert token.json()["scope"] == " ".join(CLAUDE_READ_SCOPES)
+        lines = [line for line in auth_logs.getvalue().splitlines() if line]
+        assert all(AUTH_LINE.fullmatch(line) for line in lines), lines
+        assert any(line.endswith(f"{AUTHORIZE_SCOPE_NARROWED} ok") for line in lines)
+        blob = auth_logs.getvalue()
+        for hidden in (client_id, secret, state, code, *EVERY_SCOPE.split()):
+            assert hidden not in blob
 
 
 async def test_request_within_the_client_maximum_is_not_logged_as_narrowed(gw, auth_logs):
