@@ -2,6 +2,11 @@
 
 The file is TOML (see `gateway.example.toml`). It holds no secret: each backend
 names the environment variable that carries its assertion key (ADR 005).
+
+Each tool is allowed by an any-of list of that backend's scopes (ADR 007).
+`tool_scope` is the legacy form: one scope for every tool. `default_tool_scopes`
+is that list for tools not named under `tool_scopes`. Keys there are original
+backend tool names, the same strings as `tools`, not public names.
 """
 
 from __future__ import annotations
@@ -30,12 +35,32 @@ class BackendConfig:
     prefix: str
     key_env: str
     scopes: tuple[str, ...]
-    tool_scope: str
+    # Any-of list used when a tool has no entry in `tool_scopes` (ADR 007).
+    default_tool_scopes: tuple[str, ...]
     # Original backend tool name -> public name (ADR 004).
     tools: dict[str, str]
+    # Set when the file used the legacy single `tool_scope`; otherwise None.
+    tool_scope: str | None = None
+    # Original backend tool name -> any-of scopes. Absent tools use the default.
+    tool_scopes: dict[str, tuple[str, ...]] = field(default_factory=dict)
     # Original backend prompt name -> public name.
     prompts: dict[str, str] = field(default_factory=dict)
     timeout_seconds: float = DEFAULT_BACKEND_TIMEOUT_SECONDS
+
+    def scopes_for_tool(self, original: str) -> tuple[str, ...]:
+        """Any-of scopes that allow this original tool name."""
+        return self.tool_scopes.get(original, self.default_tool_scopes)
+
+    def discovery_scopes(self) -> list[str]:
+        """Scopes for the gateway's own startup lists.
+
+        The legacy `tool_scope` is the whole list. Per-tool entries are included
+        so a tool gated by a scope outside the default is still returned at start.
+        """
+        names = set(self.default_tool_scopes)
+        for required in self.tool_scopes.values():
+            names.update(required)
+        return sorted(names)
 
 
 @dataclass(frozen=True)
@@ -94,15 +119,59 @@ def _name_map(table: dict, list_key: str, overrides_key: str, prefix: str, where
     return mapping
 
 
+def _scope_list(value: object, scopes: list[str], where: str, label: str) -> tuple[str, ...]:
+    """A non-empty any-of list, every entry one of this backend's scopes."""
+    if not isinstance(value, list) or not value or not all(isinstance(item, str) and item for item in value):
+        raise ConfigError(f"{where}: '{label}' must be a non-empty list of scopes")
+    if len(set(value)) != len(value):
+        raise ConfigError(f"{where}: '{label}' has duplicates")
+    outside = [item for item in value if item not in scopes]
+    if outside:
+        raise ConfigError(f"{where}: '{label}' has scopes outside this backend: {outside}")
+    return tuple(value)
+
+
+def _tool_policy(
+    table: dict, scopes: list[str], tools: dict[str, str], where: str
+) -> tuple[str | None, tuple[str, ...], dict[str, tuple[str, ...]]]:
+    """Legacy `tool_scope`, or `default_tool_scopes`, plus optional per-tool lists.
+
+    The two default forms cannot be combined: a single string already means
+    "this one scope for every tool that is not listed".
+    """
+    has_single = "tool_scope" in table
+    has_default = "default_tool_scopes" in table
+    if has_single and has_default:
+        raise ConfigError(f"{where}: set 'tool_scope' or 'default_tool_scopes', not both")
+    if not has_single and not has_default:
+        raise ConfigError(f"{where}: 'tool_scope' or 'default_tool_scopes' is required")
+    legacy: str | None = None
+    if has_single:
+        legacy = _str(table, "tool_scope", where)
+        if legacy not in scopes:
+            raise ConfigError(f"{where}: 'tool_scope' must be one of its 'scopes'")
+        default = (legacy,)
+    else:
+        default = _scope_list(table.get("default_tool_scopes"), scopes, where, "default_tool_scopes")
+    raw = table.get("tool_scopes", {})
+    if not isinstance(raw, dict):
+        raise ConfigError(f"{where}: 'tool_scopes' must be a table")
+    per_tool: dict[str, tuple[str, ...]] = {}
+    for name, value in raw.items():
+        if name not in tools:
+            raise ConfigError(f"{where}: 'tool_scopes' names '{name}', which is not in 'tools'")
+        per_tool[name] = _scope_list(value, scopes, where, f"tool_scopes.{name}")
+    return legacy, default, per_tool
+
+
 def _backend(name: str, table: dict) -> BackendConfig:
     where = f"backends.{name}"
     if not isinstance(table, dict):
         raise ConfigError(f"{where} must be a table")
     prefix = _str(table, "prefix", where)
     scopes = _str_list(table, "scopes", where)
-    tool_scope = _str(table, "tool_scope", where)
-    if tool_scope not in scopes:
-        raise ConfigError(f"{where}: 'tool_scope' must be one of its 'scopes'")
+    tools = _name_map(table, "tools", "public_names", prefix, where)
+    legacy, default, per_tool = _tool_policy(table, scopes, tools, where)
     timeout = table.get("timeout_seconds", DEFAULT_BACKEND_TIMEOUT_SECONDS)
     if not isinstance(timeout, (int, float)) or not 0 < timeout <= 200:
         raise ConfigError(f"{where}: 'timeout_seconds' must be a number in (0, 200]")
@@ -112,8 +181,10 @@ def _backend(name: str, table: dict) -> BackendConfig:
         prefix=prefix,
         key_env=_str(table, "key_env", where),
         scopes=tuple(scopes),
-        tool_scope=tool_scope,
-        tools=_name_map(table, "tools", "public_names", prefix, where),
+        default_tool_scopes=default,
+        tools=tools,
+        tool_scope=legacy,
+        tool_scopes=per_tool,
         prompts=_name_map(table, "prompts", "public_prompt_names", prefix, where),
         timeout_seconds=float(timeout),
     )

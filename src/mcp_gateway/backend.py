@@ -114,7 +114,7 @@ class BackendClient:
 
     async def discover(self, request_id: str) -> BackendSnapshot:
         """Read instructions and lists once, at gateway start."""
-        scopes = [self.config.tool_scope]
+        scopes = self.config.discovery_scopes()
 
         async def op(client: Client) -> BackendSnapshot:
             snapshot = BackendSnapshot(instructions=client.instructions)

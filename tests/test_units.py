@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 import base64
+import dataclasses
+import json
 import tomllib
 
 import mcp_types as types
@@ -54,8 +56,26 @@ def base_config(**client) -> dict:
 
 def test_example_config_is_valid():
     config = load_config(ROOT / "gateway.example.toml")
-    assert config.backends["training"].tools["training_constraints"] == "training_constraints"
+    training = config.backends["training"]
+    assert training.tools["training_constraints"] == "training_constraints"
+    assert training.tool_scope == "training:read"
+    assert training.default_tool_scopes == ("training:read",)
+    assert training.tool_scopes == {}
+    assert training.discovery_scopes() == ["training:read"]
     assert "training_session_summary" in config.clients["local-dev"].tools
+    brain = config.backends["brain"]
+    assert brain.tool_scope is None
+    assert brain.tools == {
+        "search": "brain_search",
+        "read_entry": "brain_read_entry",
+        "open_items": "brain_open_items",
+    }
+    assert "add_entry" not in brain.tools
+    assert brain.default_tool_scopes == ("brain:training:read", "brain:health:read")
+    assert brain.key_env == "GATEWAY_KEY_BRAIN"
+    claude = config.clients["claude"]
+    assert claude.scopes == frozenset({"training:read", "brain:training:read", "brain:health:read"})
+    assert {"brain_search", "brain_read_entry", "brain_open_items"} <= claude.tools
 
 
 def test_collision_in_public_names_is_refused():
@@ -262,6 +282,166 @@ def test_allowlist_filters_tools_and_prompts():
     assert v.tool("training_internal_maintenance") is None
     assert v.tool("training_cycle_state").original == "cycle_state"
     assert [p.name for p in v.prompts()] == ["training_weekly_review"]
+
+
+BRAIN_SCOPES = [
+    "brain:training:read", "brain:health:read", "brain:training:write", "brain:health:write",
+]
+BRAIN_TOOLS = ["search", "read_entry", "open_items", "add_entry"]
+PUBLIC_BRAIN = ["brain_search", "brain_read_entry", "brain_open_items", "brain_add_entry"]
+
+
+def brain_table() -> dict:
+    """Phase-1 names plus one write tool, so per-tool lists and the default can differ."""
+    return {
+        "url": "http://brain.internal.example.invalid/mcp",
+        "prefix": "brain",
+        "key_env": "GATEWAY_KEY_BRAIN",
+        "scopes": list(BRAIN_SCOPES),
+        "default_tool_scopes": ["brain:training:read", "brain:health:read"],
+        "tools": list(BRAIN_TOOLS),
+        "tool_scopes": {
+            # Narrower than the default: health read does not allow search.
+            "search": ["brain:training:read"],
+            "add_entry": ["brain:training:write", "brain:health:write"],
+        },
+        "prompts": [],
+    }
+
+
+def two_backend_view(client_scopes: list[str]) -> ClientView:
+    data = base_config()
+    data["backends"]["brain"] = brain_table()
+    data["clients"]["local-dev"]["scopes"] = client_scopes
+    data["clients"]["local-dev"]["tools"] = [
+        "training_session_summary", "training_exercise_progression", "training_constraints",
+        "training_cycle_state", *PUBLIC_BRAIN,
+    ]
+    config = parse_config(data)
+    catalog = build_catalog(config, {
+        "training": snapshot(),
+        "brain": BackendSnapshot(instructions="Fictional brain. Call search.",
+                                 tools=[tool(name) for name in BRAIN_TOOLS]),
+    })
+    return ClientView(client=config.clients["local-dev"], config=config, catalog=catalog)
+
+
+def test_per_tool_any_of_allows_one_match_and_denies_the_rest():
+    health = two_backend_view(["brain:health:read", "brain:health:write"])
+    assert health.tool("brain_search") is None
+    assert health.tool("brain_add_entry") is not None
+    assert health.tool("brain_add_entry").original == "add_entry"
+    training_write = two_backend_view(["brain:training:read", "brain:training:write"])
+    assert training_write.tool("brain_search") is not None
+    assert training_write.tool("brain_add_entry") is not None
+    read_only = two_backend_view(["brain:training:read"])
+    assert read_only.tool("brain_add_entry") is None
+
+
+def test_unlisted_tool_uses_the_backend_default():
+    # read_entry and open_items are not in tool_scopes, so either read scope allows them.
+    health_only = two_backend_view(["brain:health:read"])
+    assert health_only.tool("brain_read_entry") is not None
+    assert health_only.tool("brain_open_items") is not None
+    assert health_only.tool("brain_search") is None
+    assert {t.name for t in health_only.tools()} == {"brain_read_entry", "brain_open_items"}
+
+
+def test_write_scope_does_not_satisfy_a_read_list():
+    # ADR 002 rejects this grant. A token that still carried only the write scope
+    # must not pass a read list: the gateway does not expand write into read.
+    view_ok = two_backend_view(["brain:training:read", "brain:training:write"])
+    write_only = dataclasses.replace(view_ok.client, scopes=frozenset({"brain:training:write"}))
+    narrowed = ClientView(client=write_only, config=view_ok.config, catalog=view_ok.catalog)
+    assert narrowed.tool("brain_search") is None
+    assert narrowed.tool("brain_read_entry") is None
+    assert narrowed.tool("brain_add_entry") is not None
+    assert {t.name for t in narrowed.tools()} == {"brain_add_entry"}
+
+
+def test_legacy_tool_scope_still_gates_every_tool():
+    config = parse_config(base_config())
+    backend = config.backends["training"]
+    assert backend.tool_scope == "training:read"
+    assert backend.default_tool_scopes == ("training:read",)
+    assert backend.scopes_for_tool("cycle_state") == ("training:read",)
+    hidden = view(base_config(scopes=[]))
+    assert hidden.tools() == []
+    assert hidden.tool("training_cycle_state") is None
+    data = base_config()
+    del data["backends"]["training"]["tool_scope"]
+    data["backends"]["training"]["default_tool_scopes"] = ["training:read"]
+    listed = view(data)
+    assert {t.name for t in listed.tools()} == {
+        "training_session_summary", "training_exercise_progression",
+        "training_constraints", "training_cycle_state",
+    }
+
+
+def test_tools_list_hides_what_the_caller_cannot_call():
+    both = two_backend_view(["training:read", "brain:health:read"])
+    names = {t.name for t in both.tools()}
+    assert "brain_search" not in names and "brain_add_entry" not in names
+    assert {"brain_read_entry", "brain_open_items", "training_session_summary"} <= names
+    assert "Backend: brain" in both.instructions()
+    training_only = two_backend_view(["training:read"])
+    assert all(not name.startswith("brain_") for name in {t.name for t in training_only.tools()})
+    assert training_only.tool("brain_read_entry") is None
+    assert "Backend: brain" not in training_only.instructions()
+
+
+def _assertion_payload(header: str) -> dict:
+    encoded, _signature = header.split(".")
+    raw = base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4))
+    return json.loads(raw)
+
+
+def test_assertion_scopes_stay_inside_one_backend():
+    # server.py forwards scopes_for(backend) on tools/call, prompts/get and resources/read.
+    client_scopes = ["training:read", "brain:training:read", "brain:health:read", "brain:training:write"]
+    v = two_backend_view(client_scopes)
+    assert v.scopes_for("training") == ["training:read"]
+    assert v.scopes_for("brain") == ["brain:health:read", "brain:training:read", "brain:training:write"]
+    assert set(v.scopes_for("training")).isdisjoint(v.scopes_for("brain"))
+    key = new_key().encode()
+    for backend, name in (("training", "session_summary"), ("brain", "search")):
+        header = assertion.sign(
+            key, audience=backend, subject=v.client_id, scopes=v.scopes_for(backend),
+            method="tools/call", name=name,
+        )
+        payload = _assertion_payload(header)
+        assert payload["aud"] == backend
+        assert payload["scopes"] == v.scopes_for(backend)
+    brain_only = two_backend_view(["brain:health:read"])
+    assert brain_only.scopes_for("training") == []
+    discovery = v.config.backends["brain"].discovery_scopes()
+    assert discovery == [
+        "brain:health:read", "brain:health:write", "brain:training:read", "brain:training:write",
+    ]
+
+
+@pytest.mark.parametrize("mutate, message", [
+    (lambda table: table.__setitem__("tool_scope", "brain:training:read"), "not both"),
+    (lambda table: table.__setitem__("tool_scopes", {"missing": ["brain:training:read"]}), "not in 'tools'"),
+    (lambda table: table.__setitem__("tool_scopes", {"search": ["training:read"]}), "outside this backend"),
+    (lambda table: table.__setitem__("tool_scopes", {"search": []}), "non-empty"),
+    (lambda table: table.__setitem__("tool_scopes", {"search": ["brain:training:read", "brain:training:read"]}),
+     "duplicates"),
+])
+def test_per_tool_scope_config_is_refused_when_inconsistent(mutate, message):
+    data = base_config()
+    table = brain_table()
+    mutate(table)
+    data["backends"]["brain"] = table
+    with pytest.raises(ConfigError, match=message):
+        parse_config(data)
+
+
+def test_backend_without_a_tool_scope_form_is_refused():
+    data = base_config()
+    del data["backends"]["training"]["tool_scope"]
+    with pytest.raises(ConfigError, match="is required"):
+        parse_config(data)
 
 
 def test_client_without_backend_scope_sees_nothing_of_it():

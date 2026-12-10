@@ -35,7 +35,7 @@ Build the image from this repository: `docker build -t mcp-gateway:<version> .`.
 | `mcp-gateway-private` | `--private-no-auth --private-client claude`, profile `private` | `mcp-internal` | `127.0.0.1:18080:8080` (server loopback) | never |
 | `treino-mcp-http` | `treino mcp --http` (training backend, its ADR 0012) | `mcp-internal` | none | never |
 
-- Both gateway services read the same configuration file, mounted read-only at `/etc/mcp-gateway/gateway.toml`. Start from [gateway.example.toml](../gateway.example.toml) and set the backend URL to `http://treino-mcp-http:8000/mcp`.
+- Both gateway services read the same configuration file, mounted read-only at `/etc/mcp-gateway/gateway.toml`. Start from [gateway.example.toml](../gateway.example.toml) and set the training URL to `http://treino-mcp-http:8000/mcp`. A second backend is the same kind of internal URL; see section 11.
 - The OAuth service `mcp-gateway` must be defined in the compose file from step 5 on, even if it is not started. `check_deploy.py` reports `missing service` otherwise. Another name needs `--public-service`.
 - The image runs as uid 10001 (`gateway`), never as root. Both gateway services also run with a read-only root file system (`tmpfs` on `/tmp`), `cap_drop: [ALL]` and `no-new-privileges`.
 - `mcp-gateway-private` is in the compose profile `private`, with `restart: "no"`: a plain `docker compose up -d` never starts it (section 7).
@@ -67,7 +67,7 @@ Names only. Values go into the platform's secret store, or an env file owned by 
 | `TREINO_GATEWAY_HMAC_KEY` | `treino-mcp-http` | the same value as `GATEWAY_KEY_TRAINING` |
 | `TREINO_MCP_HTTP_HOST`, `TREINO_MCP_HTTP_PORT`, `TREINO_MCP_ALLOWED_HOSTS` | `treino-mcp-http` | `0.0.0.0`, `8000`, `treino-mcp-http:8000` |
 
-The gateway refuses to start when an OAuth setting is missing or malformed, and names the setting, never its value. The private listener refuses to start without `GATEWAY_PRIVATE_TOKEN`, or with `GITHUB_CLIENT_SECRET` or `GATEWAY_TOKEN_PEPPER` in its environment. A key is generated with `python -c "import secrets; print(secrets.token_urlsafe(32))"`.
+The gateway refuses to start when an OAuth setting is missing or malformed, and names the setting, never its value. The private listener refuses to start without `GATEWAY_PRIVATE_TOKEN`, or with `GITHUB_CLIENT_SECRET` or `GATEWAY_TOKEN_PEPPER` in its environment. A key is generated with `python -c "import secrets; print(secrets.token_urlsafe(32))"`. Each further backend adds its own key variable and its scopes to `scopes_supported`; section 11 is the brain backend.
 
 ## 6. Networks (Infra)
 
@@ -121,3 +121,21 @@ mcp-gateway auth create-client --config /etc/mcp-gateway/gateway.toml \
 - **Logs:** audit lines on stdout (ADR 003); auth events on stderr as `<UTC time> <event> <result>`, for example `auth.login.denied denied`. Startup writes `gateway.start ok` to stderr and no config values. uvicorn's own lines stay hidden (its level is warning) and it writes no request log.
 - **Rotating the GitHub client secret** affects the gateway and the knowledge-base backend at once (shared OAuth App): change both environments in the same window.
 - **Security fixes in the copied OAuth code** (`src/mcp_gateway/auth/`) must also go to the knowledge-base backend, until it moves behind the gateway and drops its own OAuth.
+
+## 11. Adding the brain backend
+
+The gateway already accepts more than one `[backends.<name>]` table. The knowledge-base backend is `brain`, next to `training`. The example block is in [gateway.example.toml](../gateway.example.toml). Decisions: [ADR 007](adr/007-per-tool-scope-lists.md) (which scopes allow which tool), [ADR 005](adr/005-identity-assertion-to-backends.md) (one key and one audience per backend), [ADR 002](adr/002-scopes-per-backend-and-client.md) (a write scope still needs its read scope).
+
+1. **Network.** The brain container joins `mcp-internal` only, same as `treino-mcp-http`. No published port, no proxy labels, no proxy network. The gateway calls `POST /mcp` on that network (stateless, JSON responses). The URL in the example, `http://brain.internal.example.invalid:8000/mcp`, is fictional; on the server it is the internal service name and port.
+2. **Assertion key.** Set `GATEWAY_KEY_BRAIN` on both gateway services (`mcp-gateway` and `mcp-gateway-private`). The value is base64url of at least 32 random bytes, generated the same way as `GATEWAY_KEY_TRAINING`, and it is a different key. The brain process gets the same bytes in the environment variable it uses for the gateway HMAC. The name on the gateway side is `key_env` in the backend table. The value is never written in the compose file. A training key cannot sign a brain assertion: the audience is the table name `brain`.
+3. **Scopes in the file.** `[backends.brain]` lists `brain:training:read`, `brain:health:read`, `brain:training:write` and `brain:health:write`. Phase 1 exposes the original tool names `search`, `read_entry` and `open_items`. With prefix `brain`, the public names are `brain_search`, `brain_read_entry` and `brain_open_items` (the prefix is not added a second time when a name already starts with `brain_`). `[backends.brain.tool_scopes]`, when used, is keyed by those original names. The client allowlist uses the public names.
+4. **`scopes_supported` grows.** The authorization server advertises every scope declared by every backend. After the brain table is loaded, Claude requests the new scopes along with the training ones, because it asks for the whole list.
+5. **The pre-registered client.** Put the brain read scopes on `[clients.claude]` and the phase 1 public names on its allowlist, then restart so the process reads the file. Then raise the stored maximum, or narrowing leaves the brain out:
+
+```sh
+mcp-gateway auth set-scopes --config /etc/mcp-gateway/gateway.toml \
+  --auth-db /data/auth/auth.db --client-id <id> \
+  --max-scopes training:read,brain:training:read,brain:health:read
+```
+
+`set-scopes` refuses a scope the profile does not list, so the profile is edited first. Until this command runs, a request for every announced scope is narrowed to the old maximum (`training:read` on a client created before the brain existed) and the token carries nothing the brain will accept. The new maximum also applies to tokens already issued. Do not add the write scopes until the write tools are on the allowlist. A write scope still needs the matching read scope.

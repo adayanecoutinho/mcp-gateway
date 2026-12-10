@@ -1,6 +1,6 @@
 # mcp-gateway
 
-> **Status: under construction.** The gateway runs with one backend and its own OAuth 2.1 authorization server (GitHub login restricted to one numeric user id). It is not deployed yet: [docs/deploy.md](docs/deploy.md) is the runbook for the server.
+> **Status: under construction.** The gateway runs with its own OAuth 2.1 authorization server (GitHub login restricted to one numeric user id). Configuration accepts the training backend and a brain backend ([ADR 007](docs/adr/007-per-tool-scope-lists.md)). It is not deployed yet: [docs/deploy.md](docs/deploy.md) is the runbook for the server.
 
 One remote MCP endpoint in front of several MCP servers, with:
 
@@ -30,7 +30,7 @@ backend      backend (later)
 | Backend | Repository | When |
 |---|---|---|
 | Training data (read-only) | [training-tracker](https://github.com/adayanecoutinho/training-tracker) | first backend |
-| Personal knowledge base | [personal-brain](https://github.com/adayanecoutinho/personal-brain) | after the first backend is proven |
+| Personal knowledge base | [personal-brain](https://github.com/adayanecoutinho/personal-brain) | configured ([ADR 007](docs/adr/007-per-tool-scope-lists.md)); not deployed |
 
 Both backends keep working on their own while the gateway is built. The training backend stays reachable over an SSH tunnel for evaluation and maintenance.
 
@@ -47,10 +47,14 @@ export GATEWAY_KEY_TRAINING="$(python -c 'import secrets; print(secrets.token_ur
 EXAMPLE_BACKEND_KEY="$GATEWAY_KEY_TRAINING" uv run python examples/fictional_backend/server.py --port 8101
 
 # Terminal 2: the gateway, local development mode, no authentication, loopback only.
-uv run mcp-gateway --config gateway.example.toml --insecure-dev-no-auth --dev-client local-dev
+# gateway.example.toml also declares [backends.brain] at a fictional host.
+# Copy it, delete that table, and delete the brain scopes and brain_* tools
+# from [clients.claude]. Startup contacts every backend and will not listen
+# while the fictional host is still in the file.
+uv run mcp-gateway --config gateway.toml --insecure-dev-no-auth --dev-client local-dev
 ```
 
-The MCP endpoint is `http://127.0.0.1:8080/mcp` and the health check is `http://127.0.0.1:8080/health`. Each request writes one audit line to stdout.
+The MCP endpoint is `http://127.0.0.1:8080/mcp` and the health check is `http://127.0.0.1:8080/health`. Each request writes one audit line to stdout. `gateway.toml` in that command is the local copy, not the committed example.
 
 Without a mode, the gateway refuses to start, and `--insecure-dev-no-auth` refuses a non-loopback `--host`. It also refuses to start on a public-name collision, a resource URI scheme used by two backends, a missing or short backend key, or a configured tool the backend does not offer.
 

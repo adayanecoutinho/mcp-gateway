@@ -3,7 +3,7 @@
 > **Partly implemented.** Decisions are in [docs/adr](docs/adr/README.md).
 >
 > - **Implemented:** authorization server, MCP edge, policy, router, backend clients with the signed assertion, audit, `/health`, a local development mode and a private listener without authentication.
-> - **Not yet:** the deploy ([docs/deploy.md](docs/deploy.md)) and a second backend.
+> - **Not yet:** the deploy ([docs/deploy.md](docs/deploy.md)). A second backend is accepted in configuration ([ADR 007](docs/adr/007-per-tool-scope-lists.md)); the brain service itself is not deployed.
 
 ## Components
 
@@ -11,7 +11,7 @@
 |---|---|---|
 | Authorization server | OAuth 2.1 with PKCE, GitHub login restricted to one numeric user id, consent per scope, pre-registered client, token rotation and revocation | [006](docs/adr/006-own-authorization-server-and-shared-github-login.md) |
 | MCP edge | MCP server for the client over Streamable HTTP, through the official SDK; accepts protocol revisions 2025-11-25 and 2026-07-28 | [001](docs/adr/001-python-and-official-mcp-sdk.md) |
-| Policy | Resolves the client's maximum scopes, the token scopes and the tool allowlist into what this request may see and call | [002](docs/adr/002-scopes-per-backend-and-client.md) |
+| Policy | Resolves the client's maximum scopes, the token scopes, the per-tool any-of lists and the tool allowlist into what this request may see and call | [002](docs/adr/002-scopes-per-backend-and-client.md), [007](docs/adr/007-per-tool-scope-lists.md) |
 | Router | Maps public tool and prompt names, and resource URIs, to a backend; composes server instructions | [004](docs/adr/004-backend-namespacing.md) |
 | Backend clients | One stateless MCP client per backend, with a signed identity assertion on every request | [005](docs/adr/005-identity-assertion-to-backends.md) |
 | Audit | One JSON line per request, without arguments, results or URIs | [003](docs/adr/003-audit-log-without-content.md) |
@@ -20,7 +20,7 @@
 
 | Module | Component |
 |---|---|
-| `src/mcp_gateway/config.py` | configuration: backends, public names, clients; refuses collisions, unknown scopes and short keys |
+| `src/mcp_gateway/config.py` | configuration: backends, public names, per-tool scope lists, clients; refuses collisions, unknown scopes and short keys |
 | `src/mcp_gateway/naming.py` | public names and the whole-word rewriting of original names |
 | `src/mcp_gateway/catalog.py` | router: public names and URI schemes to backends, read once at start |
 | `src/mcp_gateway/policy.py` | policy: what one client may list and call; composed instructions |
@@ -38,7 +38,7 @@
 
 1. The client calls `tools/call` with a public name, for example `training_session_summary`, and its bearer token.
 2. The MCP edge validates the token: lookup of the opaque token's digest, expiry and binding to the gateway resource. The token's client points to a configuration profile (`[clients.<name>]`). The effective scopes are the token scopes, narrowed by the client's maximum in `auth.db` and by the profile. (Without authentication, in the development mode or the private listener, every request acts as one configured profile.)
-3. Policy checks that the public name is on the profile allowlist and that the effective scopes hold the backend scope. If not, the answer is "unknown tool", the same as for a tool that does not exist.
+3. Policy checks that the public name is on the profile allowlist and that the effective scopes include at least one scope from that tool's any-of list (the backend default when the tool is not listed). If not, the answer is "unknown tool", the same as for a tool that does not exist.
 4. The router resolves the public name to the backend and its original tool name.
 5. The backend client opens one Streamable HTTP request to the backend on the internal network, with a fresh `X-Gateway-Assertion` for that backend, method and tool.
 6. The backend checks the assertion and the scope again, runs the tool and answers.
@@ -49,6 +49,7 @@ Listing (`tools/list`, `resources/list`, `prompts/list`) follows steps 1 to 3, t
 ## Guarantees
 
 - **No token pass-through.** The client token stops at the gateway. Backends receive only a short assertion signed with a key for that backend.
+- **Scopes stay with their backend.** That assertion carries only scopes the target backend declares. A training scope is not sent to the brain backend, and a brain scope is not sent to the training backend.
 - **Checked twice.** A backend refuses a request without a valid assertion and the right scope, even on the internal network.
 - **No content in logs.** Arguments, results, resource URIs, tokens and assertions never reach a log line.
 - **Coexistence.** The gateway has its own issuer, resource, token store and client. A token issued by another service is refused, and the other way around.

@@ -32,6 +32,45 @@ prompts = []
 [backends.training.public_names]
 # weekly_cardio = "training_cardio_weekly"
 
+# Knowledge-base backend. The host below is fictional; on a server the URL is
+# the internal service, the same kind of address as the training backend.
+# Remove this table and the brain_* names in [clients.claude] to run locally
+# against examples/fictional_backend only: startup contacts every backend.
+[backends.brain]
+url = "http://brain.internal.example.invalid:8000/mcp"
+prefix = "brain"
+# Same pattern as GATEWAY_KEY_TRAINING: base64url of at least 32 bytes, this backend only.
+key_env = "GATEWAY_KEY_BRAIN"
+# Audience of the assertion is the table name, "brain" (ADR 005).
+scopes = [
+  "brain:training:read",
+  "brain:health:read",
+  "brain:training:write",
+  "brain:health:write",
+]
+# Any-of default for a tool with no [backends.brain.tool_scopes] entry.
+# Phase 1 read tools use this default. Write is not expanded into read: a
+# write grant already includes the matching read scope (ADR 002), and a read
+# list does not repeat the write scopes (ADR 007).
+default_tool_scopes = ["brain:training:read", "brain:health:read"]
+timeout_seconds = 60
+# Original backend names. Public names are brain_search, brain_read_entry
+# and brain_open_items: the prefix is added once, and not repeated when a
+# name already starts with it (ADR 004). Phase 1 (read) only.
+tools = ["search", "read_entry", "open_items"]
+prompts = []
+
+# Phase 2 write tools stay out of `tools` until they ship. Keys would be the
+# original names, not the public names brain_add_entry, brain_confirm_entry,
+# brain_track_items and brain_set_item_status. Uncomment the names in `tools`
+# and this table together: without the table, those tools would inherit the
+# read default above.
+# [backends.brain.tool_scopes]
+# add_entry = ["brain:training:write", "brain:health:write"]
+# confirm_entry = ["brain:training:write", "brain:health:write"]
+# track_items = ["brain:training:write", "brain:health:write"]
+# set_item_status = ["brain:training:write", "brain:health:write"]
+
 # A pre-registered client: its maximum scopes and its allowlist of public names.
 [clients.local-dev]
 scopes = ["training:read"]
@@ -45,13 +84,17 @@ prompts = []
 
 # The profile of the Claude connector in OAuth mode. `mcp-gateway auth create-client
 # --client claude` links the pre-registered OAuth client to it: a token never gets
-# more than these scopes, and sees only these public names.
+# more than these scopes, and sees only these public names. The two brain read
+# scopes are the maximum for phase 1; write scopes stay off the profile.
 [clients.claude]
-scopes = ["training:read"]
+scopes = ["training:read", "brain:training:read", "brain:health:read"]
 tools = [
   "training_session_summary",
   "training_exercise_progression",
   "training_constraints",
   "training_cycle_state",
+  "brain_search",
+  "brain_read_entry",
+  "brain_open_items",
 ]
 prompts = []
