@@ -8,9 +8,10 @@ from __future__ import annotations
 import secrets
 import sqlite3
 from contextlib import closing
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urlencode, urlparse
 
 import pytest
+from pydantic import AnyUrl
 
 from conftest import config_text
 from test_oauth import (  # noqa: F401  (fixtures: backend, gw, auth_logs)
@@ -61,6 +62,7 @@ REFUSED = [
     "http://127.0.0.1:0/callback",
     "http://127.0.0.1:080/callback",
     "http://127.0.0.1:65536/callback",
+    "http://localhost:80/callback",
     "http://127.0.0.1:/callback",
     "http://127.0.0.1:8765/other",
     "http://127.0.0.1:8765/callback/",
@@ -86,6 +88,12 @@ def test_loopback_rule_accepts_the_three_hosts_and_any_port(uri):
 @pytest.mark.parametrize("uri", REFUSED)
 def test_loopback_rule_refuses_other_spellings(uri):
     assert not is_loopback_redirect(uri, PATH)
+
+
+@pytest.mark.parametrize("uri", ACCEPTED)
+def test_accepted_uris_are_already_in_parsed_form(uri):
+    """The SDK compares parsed URLs at /token; for accepted URIs that equals comparing the raw values."""
+    assert str(AnyUrl(uri)) == uri
 
 
 def test_loopback_rule_is_off_without_a_path():
@@ -203,6 +211,19 @@ async def test_post_authorize_checks_the_raw_value_too(gw):
     assert refused.status_code == 400
     accepted = await form_post(gw.http, "/authorize", {**params, "redirect_uri": ACCEPTED[0]})
     assert accepted.status_code in (302, 303), accepted.text
+
+
+async def test_head_authorize_with_a_form_is_checked_too(gw):
+    """Starlette routes HEAD to the authorize handler, which then reads the form."""
+    client_id, _ = loopback_client(gw)
+    _, challenge = pkce()
+    body = urlencode({"response_type": "code", "client_id": client_id, "code_challenge": challenge,
+                      "code_challenge_method": "S256", "resource": RESOURCE, "scope": "training:read",
+                      "redirect_uri": "http://127.1/callback"})
+    response = await gw.http.request("HEAD", "/authorize", content=body.encode("ascii"),
+                                     headers={"Content-Type": "application/x-www-form-urlencoded"})
+    assert response.status_code == 400
+    assert gw.github.redirect_uris == []
 
 
 async def test_two_redirect_uris_or_client_ids_are_refused(gw):

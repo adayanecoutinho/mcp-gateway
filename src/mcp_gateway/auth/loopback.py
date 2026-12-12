@@ -5,8 +5,8 @@ redirect URI is accepted beyond its registered ones only if the raw string is
 
     http://{127.0.0.1 | localhost | [::1]}[:port]<path>
 
-with the exact host spelling, a port from 1 to 65535 without leading zeros or
-no port, and a path equal to the client's loopback path: no userinfo, query,
+with the exact host spelling, a port from 1 to 65535 without leading zeros
+(80, the default, only as no port) or no port, and a path equal to the client's loopback path: no userinfo, query,
 fragment, percent-encoding or dot segment. The check runs on the raw request
 value, because the SDK's URL parsing rewrites spellings such as `127.1`.
 """
@@ -36,6 +36,7 @@ def is_loopback_redirect(uri: str, loopback_path: str | None) -> bool:
     if match is None:
         return False
     port = match.group("port")
-    if port is not None and int(port) > 65535:
+    # An explicit :80 would be stored without it, so the code would not be bound to the raw value.
+    if port is not None and (int(port) > 65535 or int(port) == 80):
         return False
     return match.group("path") == loopback_path

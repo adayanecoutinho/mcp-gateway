@@ -197,8 +197,9 @@ class LoopbackRedirectMiddleware:
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         path = scope.get("path")
         method = scope.get("method")
-        if (scope["type"] != "http" or path not in REDIRECT_PATHS
-                or method not in (("GET", "POST") if path == "/authorize" else ("POST",))):
+        # /authorize: the SDK reads the query on GET and the form on any other method
+        # (Starlette also routes HEAD there), so every method is checked the same way.
+        if scope["type"] != "http" or path not in REDIRECT_PATHS or (path == "/token" and method != "POST"):
             await self.app(scope, receive, send)
             return
         if method == "GET":

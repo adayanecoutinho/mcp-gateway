@@ -154,7 +154,7 @@ mcp-gateway auth set-redirects --auth-db /data/auth/auth.db \
 
 - `create-client` takes the same `--allow-loopback --loopback-path <path>` options.
 - `--no-loopback` turns it off again: only Claude's callback is accepted.
-- Accepted, beyond the registered URI: `http://127.0.0.1[:port]<path>`, `http://localhost[:port]<path>` and `http://[::1][:port]<path>`, with any port from 1 to 65535, and `<path>` exactly the loopback path. Everything else is refused with 400: https, another host, another spelling of the address (`127.1`, `LOCALHOST`, `localhost.`), userinfo, another path, a query or a fragment.
+- Accepted, beyond the registered URI: `http://127.0.0.1[:port]<path>`, `http://localhost[:port]<path>` and `http://[::1][:port]<path>`, with any port from 1 to 65535 (port 80 only written as no port), and `<path>` exactly the loopback path. Everything else is refused with 400: https, another host, another spelling of the address (`127.1`, `LOCALHOST`, `localhost.`), userinfo, another path, a query or a fragment.
 - The token request must send the same `redirect_uri` as the authorize request.
 - Enable it only on clients whose scopes are limited, such as a client that holds only the read and write scopes of one area. Any process on the user's machine can listen on a loopback port; PKCE and the client secret still guard the exchange.
 - The agent is configured with the gateway URL `https://<gateway host>/mcp`, the client id and the secret, and a callback on the path given here.
