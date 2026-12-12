@@ -14,14 +14,16 @@ from starlette.responses import HTMLResponse, Response
 from .scopes import ACCESS_LABELS, ScopeInfo
 
 _DEFAULT_PORTS = {"http": 80, "https": 443}
+_HTTP_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 _CSP_UNSAFE = frozenset(" \t\r\n;,'\"\\")
 
 
 def safe_form_action_origin(redirect_uri: str) -> str | None:
     """Return a CSP origin for form-action, or None if the URI is not safe.
 
-    Only https, or http with hostname localhost, is accepted. The result is
-    scheme, host and port (when not the default) — never path, query or fragment.
+    Only https, or http with a loopback host (localhost, 127.0.0.1 or [::1]; ADR 008),
+    is accepted. The result is scheme, host and port (when not the default) — never
+    path, query or fragment.
     """
     if not redirect_uri or any(ch in redirect_uri for ch in "\t\r\n"):
         return None
@@ -35,7 +37,7 @@ def safe_form_action_origin(redirect_uri: str) -> str | None:
         return None
     if not host or scheme not in _DEFAULT_PORTS:
         return None
-    if scheme == "http" and host != "localhost":
+    if scheme == "http" and host not in _HTTP_HOSTS:
         return None
     try:
         host.encode("ascii")
