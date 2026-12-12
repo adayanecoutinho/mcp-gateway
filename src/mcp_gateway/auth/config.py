@@ -21,7 +21,8 @@ REQUIRED_ENV = (
 MIN_PEPPER_CHARS = 32
 GITHUB_CALLBACK_PATH = "/oauth/github/callback"
 MCP_PATH = "/mcp"
-# Claude's published OAuth callback: the only redirect URI of the pre-registered client.
+# Claude's published OAuth callback: the registered redirect URI of every client.
+# A client may also accept loopback redirect URIs, if enabled for it (ADR 008).
 CLAUDE_REDIRECT_URI = "https://claude.ai/api/mcp/auth_callback"
 
 

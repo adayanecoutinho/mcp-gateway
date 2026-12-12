@@ -12,6 +12,8 @@ Copied from the knowledge-base backend (ADR 006) and hardened after review:
   id (it is not a secret) but not the secret cannot exhaust the owner's refresh.
   Anonymous routes are keyed by the client address (the real one behind the
   proxy when `--forwarded-allow-ips` is set).
+- For a client that enabled loopback redirect URIs (ADR 008), `/authorize` and
+  `/token` check the raw `redirect_uri` before the SDK parses and rewrites it.
 """
 
 from __future__ import annotations
@@ -24,11 +26,16 @@ from collections import defaultdict, deque
 from collections.abc import Callable
 from urllib.parse import parse_qsl, unquote, urlencode
 
+from starlette.requests import Request
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from . import logging as authlog
+from .loopback import is_loopback_redirect
 from .security import digest
+from .store import ClientRow
 
 CLIENT_AUTH_PATHS = ("/token", "/revoke")
+REDIRECT_PATHS = ("/authorize", "/token")
 LIMITED_PATHS = ("/authorize", "/token", "/revoke", "/oauth/github/callback", "/oauth/consent")
 WINDOW_SECONDS = 60
 MAX_REQUESTS = 60
@@ -168,6 +175,67 @@ class ClientSecretDigestMiddleware:
                    if k.lower() not in (b"authorization", b"content-length", b"content-type")]
         headers += [(b"content-type", FORM_TYPE.encode()), (b"content-length", str(len(new_body)).encode())]
         await self.app({**scope, "headers": headers}, _replay(new_body), send)
+
+
+class LoopbackRedirectMiddleware:
+    """Check the raw `redirect_uri` of a loopback-enabled client on /authorize and /token (ADR 008).
+
+    The SDK parses `redirect_uri` into a URL that rewrites spellings such as
+    `127.1` or `LOCALHOST`, so the loopback rule runs here, on the value as
+    sent. A request that names a loopback-enabled client must carry one
+    `client_id` and at most one `redirect_uri`, either exactly one of the
+    client's registered URIs or a loopback URI with its path; anything else is
+    refused with 400 and no redirect. Requests for other clients pass
+    untouched, so they keep the SDK's exact match. Placed inside
+    ClientSecretDigestMiddleware, so `/token` already has `client_id` in the form.
+    """
+
+    def __init__(self, app: ASGIApp, get_client: Callable[[str], ClientRow | None]) -> None:
+        self.app = app
+        self.get_client = get_client
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        path = scope.get("path")
+        method = scope.get("method")
+        if (scope["type"] != "http" or path not in REDIRECT_PATHS
+                or method not in (("GET", "POST") if path == "/authorize" else ("POST",))):
+            await self.app(scope, receive, send)
+            return
+        if method == "GET":
+            # The same parsing as Starlette's query_params, which the SDK reads.
+            items: list[tuple[str, object]] = list(
+                parse_qsl(scope.get("query_string", b"").decode("latin-1"), keep_blank_values=True)
+            )
+        else:
+            try:
+                body = await read_form_body(scope, receive)
+            except _Refused as refused:
+                await _respond(send, refused.status, refused.error)
+                return
+            receive = _replay(body)
+            form = await Request(scope, _replay(body)).form()
+            items = list(form.multi_items())
+            await form.close()
+        client_ids = [value for key, value in items if key == "client_id"]
+        rows = [self.get_client(value) for value in client_ids if isinstance(value, str)]
+        flagged = [row for row in rows if row is not None and row.allow_loopback]
+        if flagged and not _redirect_allowed(flagged[0], client_ids, items):
+            if path == "/authorize":
+                authlog.event(authlog.AUTHORIZE_DENIED, "invalid_request")
+            await _respond(send, 400, "invalid_request")
+            return
+        await self.app(scope, receive, send)
+
+
+def _redirect_allowed(row: ClientRow, client_ids: list[object], items: list[tuple[str, object]]) -> bool:
+    if len(client_ids) != 1:
+        return False
+    uris = [value for key, value in items if key == "redirect_uri"]
+    if not uris:
+        return True  # the SDK falls back to the single registered URI, as for every client
+    if len(uris) > 1 or not isinstance(uris[0], str):  # a file part is never a URI
+        return False
+    return uris[0] in row.redirect_uris or is_loopback_redirect(uris[0], row.loopback_path)
 
 
 class RateLimitMiddleware:
