@@ -24,6 +24,7 @@ from pydantic import AnyUrl, PrivateAttr
 from . import logging as authlog
 from .config import AuthConfig
 from .github import GitHubIdentity
+from .loopback import is_loopback_redirect
 from .scopes import ScopeCatalog
 from .security import digest, new_id, new_token
 from .store import (
@@ -52,6 +53,8 @@ class GatewayClientInformation(OAuthClientInformationFull):
     _known_scopes: frozenset[str] = PrivateAttr(default_factory=frozenset)
     # The handler calls validate_redirect_uri again while building the error response.
     _redirect_refusal_logged: bool = PrivateAttr(default=False)
+    # ADR 008: set only for a client that enabled loopback redirect URIs.
+    _loopback_path: str | None = PrivateAttr(default=None)
 
     def validate_scope(self, requested_scope: str | None) -> list[str] | None:
         if requested_scope is None:
@@ -70,6 +73,9 @@ class GatewayClientInformation(OAuthClientInformationFull):
         return granted
 
     def validate_redirect_uri(self, redirect_uri: AnyUrl | None) -> AnyUrl:
+        # Second barrier: LoopbackRedirectMiddleware already checked the raw value (ADR 008).
+        if redirect_uri is not None and is_loopback_redirect(str(redirect_uri), self._loopback_path):
+            return redirect_uri
         try:
             return super().validate_redirect_uri(redirect_uri)
         except InvalidRedirectUriError:
@@ -105,6 +111,7 @@ class GatewayOAuthProvider:
             scope=" ".join(row.max_scopes),
         )
         info._known_scopes = frozenset(self.scopes.all)
+        info._loopback_path = row.loopback_path if row.allow_loopback else None
         return info
 
     async def get_client(self, client_id: str) -> OAuthClientInformationFull | None:

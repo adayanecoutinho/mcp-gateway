@@ -108,7 +108,7 @@ mcp-gateway auth create-client --config /etc/mcp-gateway/gateway.toml \
 
 - It prints `client_id` and `client_secret` once. The secret is stored only as a digest; store it in a password manager now.
 - `--client` names the `[clients.<name>]` profile whose scopes and tool allowlist apply. `--max-scopes` can narrow the scopes further.
-- The redirect URI is fixed to `https://claude.ai/api/mcp/auth_callback`.
+- The redirect URI is fixed to `https://claude.ai/api/mcp/auth_callback`. A client may also accept loopback redirect URIs for local agents (section 12).
 - Claude may authenticate at `/token` with `client_secret_post` or `client_secret_basic`; its documentation does not say which, so the gateway accepts both. `offline_access` is not advertised, on purpose: the gateway always issues a refresh token, and if the scope were in `scopes_supported`, Claude would request it and `/authorize` would refuse it with `invalid_scope`, because it is in no client's maximum.
 - A request for scopes the gateway knows, but wider than the client's maximum, is narrowed to that maximum, so the consent page and the issued token carry only the granted scopes.
 - A deployment whose clients do not hold every scope of the vocabulary may list only the granted scopes in the backend vocabulary as a workaround on versions before this change. From this version on the full vocabulary, including write, can be announced again, because a wider request is narrowed.
@@ -121,6 +121,7 @@ mcp-gateway auth create-client --config /etc/mcp-gateway/gateway.toml \
 - **Logs:** audit lines on stdout (ADR 003); auth events on stderr as `<UTC time> <event> <result>`, for example `auth.login.denied denied`. Startup writes `gateway.start ok` to stderr and no config values. uvicorn's own lines stay hidden (its level is warning) and it writes no request log.
 - **Rotating the GitHub client secret** affects the gateway and the knowledge-base backend at once (shared OAuth App): change both environments in the same window.
 - **Security fixes in the copied OAuth code** (`src/mcp_gateway/auth/`) must also go to the knowledge-base backend, until it moves behind the gateway and drops its own OAuth.
+- `POST /authorize` also takes at most 16 KiB of body ([ADR 008](adr/008-per-client-loopback-redirect-uris.md)).
 
 ## 11. Adding the brain backend
 
@@ -139,3 +140,21 @@ mcp-gateway auth set-scopes --config /etc/mcp-gateway/gateway.toml \
 ```
 
 `set-scopes` refuses a scope the profile does not list, so the profile is edited first. Until this command runs, a request for every announced scope is narrowed to the old maximum (`training:read` on a client created before the brain existed) and the token carries nothing the brain will accept. The new maximum also applies to tokens already issued. Do not add the write scopes until the write tools are on the allowlist. A write scope still needs the matching read scope.
+
+## 12. Loopback redirect URIs for local agents (owner)
+
+Local agents (coding assistants in a terminal or an editor) receive the code on a loopback listener such as `http://127.0.0.1:<port>/callback`, often on a random port. A client can accept those redirect URIs ([ADR 008](adr/008-per-client-loopback-redirect-uris.md), RFC 8252 §7.3). It is off by default and enabled per client, never globally.
+
+Enable it on an existing client, inside the `mcp-gateway` container. The secret is not rotated and the command prints only `ok`:
+
+```sh
+mcp-gateway auth set-redirects --auth-db /data/auth/auth.db \
+  --client-id <id> --allow-loopback --loopback-path /callback
+```
+
+- `create-client` takes the same `--allow-loopback --loopback-path <path>` options.
+- `--no-loopback` turns it off again: only Claude's callback is accepted.
+- Accepted, beyond the registered URI: `http://127.0.0.1[:port]<path>`, `http://localhost[:port]<path>` and `http://[::1][:port]<path>`, with any port from 1 to 65535 (port 80 only written as no port), and `<path>` exactly the loopback path. Everything else is refused with 400: https, another host, another spelling of the address (`127.1`, `LOCALHOST`, `localhost.`), userinfo, another path, a query or a fragment.
+- The token request must send the same `redirect_uri` as the authorize request.
+- Enable it only on clients whose scopes are limited, such as a client that holds only the read and write scopes of one area. Any process on the user's machine can listen on a loopback port; PKCE and the client secret still guard the exchange.
+- The agent is configured with the gateway URL `https://<gateway host>/mcp`, the client id and the secret, and a callback on the path given here.

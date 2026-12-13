@@ -31,7 +31,9 @@ CREATE TABLE IF NOT EXISTS clients (
     redirect_uris TEXT NOT NULL,
     max_scopes TEXT NOT NULL,
     created_at INTEGER NOT NULL,
-    last_used_at INTEGER NOT NULL
+    last_used_at INTEGER NOT NULL,
+    allow_loopback INTEGER NOT NULL DEFAULT 0,
+    loopback_path TEXT
 );
 CREATE TABLE IF NOT EXISTS pending_requests (
     id TEXT PRIMARY KEY,
@@ -98,6 +100,9 @@ class ClientRow:
     profile: str
     redirect_uris: list[str]
     max_scopes: list[str]
+    # ADR 008: loopback redirect URIs (RFC 8252 §7.3), off unless enabled for this client.
+    allow_loopback: bool = False
+    loopback_path: str | None = None
 
 
 @dataclass(frozen=True)
@@ -170,6 +175,11 @@ def _migrate(conn: sqlite3.Connection) -> None:
     columns = {row["name"] for row in conn.execute("PRAGMA table_info(authorization_codes)")}
     if "family_id" not in columns:
         conn.execute("ALTER TABLE authorization_codes ADD COLUMN family_id TEXT")
+    client_columns = {row["name"] for row in conn.execute("PRAGMA table_info(clients)")}
+    if "allow_loopback" not in client_columns:
+        conn.execute("ALTER TABLE clients ADD COLUMN allow_loopback INTEGER NOT NULL DEFAULT 0")
+    if "loopback_path" not in client_columns:
+        conn.execute("ALTER TABLE clients ADD COLUMN loopback_path TEXT")
 
 
 class AuthStore:
@@ -219,15 +229,18 @@ class AuthStore:
         max_scopes: list[str],
         *,
         profile: str,
+        loopback_path: str | None = None,
         now: int | None = None,
     ) -> None:
+        """`loopback_path` set enables loopback redirect URIs with that path (ADR 008)."""
         stamp = now or _now()
 
         def work(conn: sqlite3.Connection) -> None:
             conn.execute(
                 "INSERT INTO clients"
-                " (client_id, secret_digest, profile, redirect_uris, max_scopes, created_at, last_used_at)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                " (client_id, secret_digest, profile, redirect_uris, max_scopes, created_at, last_used_at,"
+                " allow_loopback, loopback_path)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     client_id,
                     secret_digest,
@@ -236,6 +249,8 @@ class AuthStore:
                     json.dumps(max_scopes),
                     stamp,
                     stamp,
+                    int(loopback_path is not None),
+                    loopback_path,
                 ),
             )
 
@@ -253,6 +268,19 @@ class AuthStore:
 
         return self._run(work)
 
+    def set_client_loopback(self, client_id: str, loopback_path: str | None) -> bool:
+        """Enable loopback redirect URIs with `loopback_path`, or disable them with None (ADR 008).
+        The secret and the registered redirect URIs are not touched."""
+
+        def work(conn: sqlite3.Connection) -> bool:
+            cursor = conn.execute(
+                "UPDATE clients SET allow_loopback = ?, loopback_path = ? WHERE client_id = ?",
+                (int(loopback_path is not None), loopback_path, client_id),
+            )
+            return cursor.rowcount == 1
+
+        return self._run(work)
+
     def get_client(self, client_id: str) -> ClientRow | None:
         def work(conn: sqlite3.Connection) -> ClientRow | None:
             row = conn.execute("SELECT * FROM clients WHERE client_id = ?", (client_id,)).fetchone()
@@ -264,6 +292,9 @@ class AuthStore:
                 profile=row["profile"],
                 redirect_uris=json.loads(row["redirect_uris"]),
                 max_scopes=json.loads(row["max_scopes"]),
+                # Both must be set: a flag without a path accepts nothing.
+                allow_loopback=bool(row["allow_loopback"]) and bool(row["loopback_path"]),
+                loopback_path=row["loopback_path"] if row["allow_loopback"] else None,
             )
 
         return self._run(work)

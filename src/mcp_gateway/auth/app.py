@@ -18,7 +18,7 @@ from ..config import GatewayConfig
 from ..policy import ClientView
 from .config import AuthConfig
 from .github import GitHubIdentity, HttpxGitHubIdentity
-from .middleware import ClientSecretDigestMiddleware, RateLimitMiddleware
+from .middleware import ClientSecretDigestMiddleware, LoopbackRedirectMiddleware, RateLimitMiddleware
 from .provider import GatewayOAuthProvider
 from .routes import auth_page_routes
 from .scopes import ScopeCatalog
@@ -78,6 +78,8 @@ def extra_routes(config: AuthConfig, provider: GatewayOAuthProvider) -> list[Rou
 
 def wrap_app(app: ASGIApp, provider: GatewayOAuthProvider) -> ASGIApp:
     pepper = provider.config.token_pepper
+    # Inside the digest middleware: /token reaches it with client_id in the form (ADR 008).
+    app = LoopbackRedirectMiddleware(app, provider.store.get_client)
     app = ClientSecretDigestMiddleware(app, pepper)
 
     def is_authentic_client(client_id: str, secret: str) -> bool:

@@ -1,7 +1,9 @@
-"""`mcp-gateway auth ...`: create the pre-registered client, change its scopes, revoke everything.
+"""`mcp-gateway auth ...`: create a pre-registered client, change its scopes or redirects, revoke everything.
 
 Run on the server, inside the gateway container. The client secret is shown
-once and stored only as a digest. The redirect URI is always Claude's callback.
+once and stored only as a digest. The registered redirect URI is always
+Claude's callback; a client may also accept loopback redirect URIs for local
+agents, enabled per client (ADR 008).
 """
 
 from __future__ import annotations
@@ -13,6 +15,7 @@ from pathlib import Path
 
 from ..config import ConfigError, GatewayConfig, load_config
 from .config import CLAUDE_REDIRECT_URI, PEPPER_ENV
+from .loopback import valid_loopback_path
 from .scopes import ScopeCatalog
 from .security import digest, new_token
 from .store import AuthStore
@@ -29,6 +32,14 @@ def parse_auth_args(argv: list[str]) -> argparse.Namespace:
     create.add_argument("--auth-db", type=Path, required=True)
     create.add_argument("--client", required=True, help="the [clients.<name>] profile that holds its allowlist")
     create.add_argument("--max-scopes", help="comma-separated scopes (default: all scopes of the profile)")
+    _loopback_args(create)
+
+    redirects = sub.add_parser("set-redirects", help="enable or disable loopback redirect URIs of a client (no new secret)")
+    redirects.add_argument("--auth-db", type=Path, required=True)
+    redirects.add_argument("--client-id", required=True)
+    toggle = redirects.add_mutually_exclusive_group(required=True)
+    toggle.add_argument("--no-loopback", action="store_true", help="accept only the registered redirect URI")
+    _loopback_args(toggle, redirects)
 
     set_scopes = sub.add_parser("set-scopes", help="change the maximum scopes of a client (no new secret)")
     set_scopes.add_argument("--config", required=True, help="gateway TOML file")
@@ -41,6 +52,25 @@ def parse_auth_args(argv: list[str]) -> argparse.Namespace:
     for subcommand in sub.choices.values():
         subcommand.allow_abbrev = False
     return parser.parse_args(argv)
+
+
+def _loopback_args(group, parser=None) -> None:
+    group.add_argument("--allow-loopback", action="store_true",
+                       help="also accept http://{127.0.0.1,localhost,[::1]}[:any port]<loopback path> (ADR 008)")
+    (parser or group).add_argument("--loopback-path", help="the path of the loopback redirect URI, such as /callback")
+
+
+def _loopback_path(args: argparse.Namespace) -> tuple[str | None, str | None]:
+    """(path to store or None, problem)."""
+    if not args.allow_loopback:
+        if args.loopback_path is not None:
+            return None, "--loopback-path needs --allow-loopback"
+        return None, None
+    if args.loopback_path is None:
+        return None, "--allow-loopback needs --loopback-path"
+    if not valid_loopback_path(args.loopback_path):
+        return None, "--loopback-path must be an absolute path of plain segments, such as /callback"
+    return args.loopback_path, None
 
 
 def _error(message: str) -> int:
@@ -71,7 +101,7 @@ def run_auth_command(argv: list[str], environ: dict[str, str] | None = None) -> 
     args = parse_auth_args(argv)
     env = os.environ if environ is None else environ
 
-    if args.auth_command in ("revoke-all", "set-scopes"):
+    if args.auth_command in ("revoke-all", "set-scopes", "set-redirects"):
         # Never create a database here: a wrong path must fail, not report success.
         try:
             existing = AuthStore(args.auth_db, create=False)
@@ -82,6 +112,15 @@ def run_auth_command(argv: list[str], environ: dict[str, str] | None = None) -> 
         access, refresh = existing.revoke_all_tokens()
         print(f"revoked {access} access and {refresh} refresh tokens, all codes and pending logins",
               file=sys.stderr)
+        return 0
+
+    if args.auth_command == "set-redirects":
+        loopback_path, problem = _loopback_path(args)
+        if problem:
+            return _error(problem)
+        if not existing.set_client_loopback(args.client_id, loopback_path):
+            return _error("client not found")
+        print("ok")  # nothing about the client, and no secret is created
         return 0
 
     config = _load(args.config)
@@ -110,12 +149,16 @@ def run_auth_command(argv: list[str], environ: dict[str, str] | None = None) -> 
     scopes, problem = _scopes(raw, config, args.client)
     if problem:
         return _error(problem)
+    loopback_path, problem = _loopback_path(args)
+    if problem:
+        return _error(problem)
     client_id = new_token()
     while client_id.startswith("-"):  # an id must be usable as a command-line value
         client_id = new_token()
     secret = new_token()
     AuthStore(args.auth_db).add_client(
-        client_id, digest(env[PEPPER_ENV], secret), [CLAUDE_REDIRECT_URI], scopes, profile=args.client
+        client_id, digest(env[PEPPER_ENV], secret), [CLAUDE_REDIRECT_URI], scopes, profile=args.client,
+        loopback_path=loopback_path,
     )
     print(f"client_id: {client_id}")
     print(f"client_secret: {secret}")
