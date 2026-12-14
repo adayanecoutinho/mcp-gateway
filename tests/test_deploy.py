@@ -48,7 +48,7 @@ def test_private_only_stage_needs_no_labels_anywhere(compose):
     assert any("must have proxy labels" in e for e in check_deploy.check(without_labels(compose), "public"))
 
 
-@pytest.mark.parametrize("service", ["mcp-gateway-private", "treino-mcp-http"])
+@pytest.mark.parametrize("service", ["mcp-gateway-private", "treino-mcp-http", "financas-mcp-http"])
 def test_proxy_labels_on_another_service_fail(compose, service):
     compose["services"][service]["labels"] = ["traefik.enable=true"]
     assert any(f"{service} must not have proxy labels" in e for e in check_deploy.check(compose))
@@ -207,6 +207,21 @@ def test_example_compose_hardens_the_gateway_containers(compose):
     command = compose["services"]["mcp-gateway"]["command"]
     # R2-3: the proxy subnet comes from the server, never a guessed default.
     assert command[command.index("--forwarded-allow-ips") + 1] == "${PROXY_SUBNET:?}"
+
+
+def test_financas_backend_stays_internal_and_reads_its_token_from_a_file(compose):
+    service = compose["services"]["financas-mcp-http"]
+    assert service["entrypoint"] == ["financas-backend"]
+    assert "ports" not in service and "labels" not in service
+    assert service["networks"] == ["mcp-internal", "financas-review"]
+    assert compose["networks"]["financas-review"]["internal"] is True
+    assert "financas-review" not in compose["services"]["mcp-gateway"]["networks"]
+    assert service["secrets"] == ["financas_review_token"]
+    assert "FINANCAS_REVIEW_TOKEN" not in service["environment"]
+    assert service["read_only"] is True and service["cap_drop"] == ["ALL"]
+    # Not the image's gateway healthcheck on 8080: this backend has no /health.
+    probe = service["healthcheck"]["test"][-1]
+    assert "127.0.0.1:8000/mcp" in probe and "401" in probe
 
 
 def test_example_compose_holds_no_secret_value(compose):

@@ -8,6 +8,10 @@
 #   with `docker compose --profile private up -d mcp-gateway-private`.
 # - treino-mcp-http: the training backend over internal HTTP (its ADR 0012);
 #   no port, no labels, internal network only.
+# - financas-mcp-http: the financas backend from this repository (ADR 009), an
+#   MCP adapter in front of the bridge's internal review API; same image, its
+#   own entrypoint; no port, no labels; mcp-internal plus the network it shares
+#   with the bridge. The review API token comes from a file, never from Git.
 # Check with: python scripts/check_deploy.py --stage public docker-compose.yml
 
 services:
@@ -36,6 +40,7 @@ services:
       ALLOWED_GITHUB_USER_ID: ${ALLOWED_GITHUB_USER_ID:?}
       GATEWAY_TOKEN_PEPPER: ${GATEWAY_TOKEN_PEPPER:?}
       GATEWAY_KEY_TRAINING: ${GATEWAY_KEY_TRAINING:?}
+      GATEWAY_KEY_FINANCAS: ${GATEWAY_KEY_FINANCAS:?}
     volumes:
       # New named volume: inherits owner 10001 and mode 700 from the image.
       - gateway-auth:/data/auth
@@ -73,6 +78,7 @@ services:
       - claude
     environment:
       GATEWAY_KEY_TRAINING: ${GATEWAY_KEY_TRAINING:?}
+      GATEWAY_KEY_FINANCAS: ${GATEWAY_KEY_FINANCAS:?}
       # At least 32 characters; the tunnel client sends Authorization: Bearer <it>.
       GATEWAY_PRIVATE_TOKEN: ${GATEWAY_PRIVATE_TOKEN:?}
     volumes:
@@ -105,6 +111,55 @@ services:
       - mcp-internal
     restart: unless-stopped
 
+  financas-mcp-http:
+    image: mcp-gateway:local
+    entrypoint: ["financas-backend"]
+    command: ["--host", "0.0.0.0", "--port", "8000"]
+    environment:
+      # The same bytes as GATEWAY_KEY_FINANCAS on the gateway services.
+      FINANCAS_GATEWAY_KEY: ${GATEWAY_KEY_FINANCAS:?}
+      # The bridge's review API on the shared internal network, for example
+      # http://<bridge service>:<port>; no credentials in the URL.
+      FINANCAS_REVIEW_URL: ${FINANCAS_REVIEW_URL:?}
+      FINANCAS_REVIEW_TOKEN_FILE: ${FINANCAS_REVIEW_TOKEN_FILE:-/run/secrets/financas_review_token}
+      FINANCAS_MCP_ALLOWED_HOSTS: financas-mcp-http:8000
+    # The image's own healthcheck is the gateway's /health on 8080. This
+    # backend has no /health: it is up when POST /mcp without the assertion
+    # answers 401.
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - |
+          import urllib.request as u, urllib.error as e
+          try: u.urlopen(u.Request("http://127.0.0.1:8000/mcp", data=b'{"method": "ping"}'), timeout=3)
+          except e.HTTPError as x: raise SystemExit(x.code != 401)
+          raise SystemExit(1)
+      interval: 30s
+      timeout: 5s
+      start_period: 30s
+      retries: 3
+    secrets:
+      - financas_review_token
+    networks:
+      - mcp-internal
+      - financas-review
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
+secrets:
+  # A file on the server, readable by uid 10001 (mode 400), holding only the
+  # review API token. Never committed.
+  financas_review_token:
+    file: ${FINANCAS_REVIEW_TOKEN_HOST_FILE:?}
+
 volumes:
   gateway-auth:
 
@@ -113,3 +168,7 @@ networks:
     external: true
   # Shared only by the gateway services and the backends. Not the proxy network.
   mcp-internal:
+  # Shared only by financas-mcp-http and the bridge's review API. The gateway
+  # does not join it.
+  financas-review:
+    internal: true

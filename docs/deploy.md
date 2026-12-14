@@ -27,13 +27,14 @@ The gateway always sends its own callback as `redirect_uri`, in the authorizatio
 
 ## 3. Image and containers (Infra)
 
-Build the image from this repository: `docker build -t mcp-gateway:<version> .`. Use [docker-compose.example.yml](../docker-compose.example.yml) as the template. Three services:
+Build the image from this repository: `docker build -t mcp-gateway:<version> .`. Use [docker-compose.example.yml](../docker-compose.example.yml) as the template. Four services:
 
 | Service | Command | Networks | Ports | Proxy labels |
 |---|---|---|---|---|
 | `mcp-gateway` | OAuth mode: `--public-url https://<gateway host> --auth-db /data/auth/auth.db --forwarded-allow-ips <proxy subnet>` | `proxy`, `mcp-internal` | none | yes, step 6 only |
 | `mcp-gateway-private` | `--private-no-auth --private-client claude`, profile `private` | `mcp-internal` | `127.0.0.1:18080:8080` (server loopback) | never |
 | `treino-mcp-http` | `treino mcp --http` (training backend, its ADR 0012) | `mcp-internal` | none | never |
+| `financas-mcp-http` | entrypoint `financas-backend`, `--host 0.0.0.0 --port 8000` (same image, [ADR 009](adr/009-financas-review-backend.md)) | `mcp-internal`, `financas-review` | none | never |
 
 - Both gateway services read the same configuration file, mounted read-only at `/etc/mcp-gateway/gateway.toml`. Start from [gateway.example.toml](../gateway.example.toml) and set the training URL to `http://treino-mcp-http:8000/mcp`. A second backend is the same kind of internal URL; see section 11.
 - The OAuth service `mcp-gateway` must be defined in the compose file from step 5 on, even if it is not started. `check_deploy.py` reports `missing service` otherwise. Another name needs `--public-service`.
@@ -66,6 +67,12 @@ Names only. Values go into the platform's secret store, or an env file owned by 
 | `GATEWAY_KEY_TRAINING` | both gateway services | assertion key for the training backend: base64url of at least 32 random bytes |
 | `TREINO_GATEWAY_HMAC_KEY` | `treino-mcp-http` | the same value as `GATEWAY_KEY_TRAINING` |
 | `TREINO_MCP_HTTP_HOST`, `TREINO_MCP_HTTP_PORT`, `TREINO_MCP_ALLOWED_HOSTS` | `treino-mcp-http` | `0.0.0.0`, `8000`, `treino-mcp-http:8000` |
+| `GATEWAY_KEY_FINANCAS` | both gateway services | assertion key for the financas backend: base64url of at least 32 random bytes, a different key |
+| `FINANCAS_GATEWAY_KEY` | `financas-mcp-http` | the same value as `GATEWAY_KEY_FINANCAS` |
+| `FINANCAS_REVIEW_URL` | `financas-mcp-http` | base URL of the bridge's internal review API, without credentials |
+| `FINANCAS_REVIEW_TOKEN_FILE` | `financas-mcp-http` | path of the token file inside the container; default in the example `/run/secrets/financas_review_token` |
+| `FINANCAS_REVIEW_TOKEN_HOST_FILE` | compose interpolation of the `financas_review_token` secret | path of the token file on the server: readable by uid 10001, mode 400, never committed |
+| `FINANCAS_MCP_ALLOWED_HOSTS` | `financas-mcp-http` | `financas-mcp-http:8000` |
 
 The gateway refuses to start when an OAuth setting is missing or malformed, and names the setting, never its value. The private listener refuses to start without `GATEWAY_PRIVATE_TOKEN`, or with `GITHUB_CLIENT_SECRET` or `GATEWAY_TOKEN_PEPPER` in its environment. A key is generated with `python -c "import secrets; print(secrets.token_urlsafe(32))"`. Each further backend adds its own key variable and its scopes to `scopes_supported`; section 11 is the brain backend.
 
@@ -158,3 +165,23 @@ mcp-gateway auth set-redirects --auth-db /data/auth/auth.db \
 - The token request must send the same `redirect_uri` as the authorize request.
 - Enable it only on clients whose scopes are limited, such as a client that holds only the read and write scopes of one area. Any process on the user's machine can listen on a loopback port; PKCE and the client secret still guard the exchange.
 - The agent is configured with the gateway URL `https://<gateway host>/mcp`, the client id and the secret, and a callback on the path given here.
+
+## 13. Adding the financas backend
+
+The financas backend lets the owner review in the chat the captures the finance bridge did not confirm on its own ([ADR 009](adr/009-financas-review-backend.md)). It runs from the gateway image with the entrypoint `financas-backend`. The example block is `[backends.financas]` in [gateway.example.toml](../gateway.example.toml), and the service is `financas-mcp-http` in [docker-compose.example.yml](../docker-compose.example.yml).
+
+1. **Network.** `financas-mcp-http` joins `mcp-internal`, so the gateway reaches it, and `financas-review`, an internal network shared only with the bridge's review API. No published port, no proxy labels, no proxy network. The gateway services do not join `financas-review`. In the gateway file the URL is `http://financas-mcp-http:8000/mcp`.
+2. **Assertion key.** Set `GATEWAY_KEY_FINANCAS` on both gateway services, and the same value as `FINANCAS_GATEWAY_KEY` on `financas-mcp-http`. Generate it the same way as `GATEWAY_KEY_TRAINING`; it is a different key. The audience is the table name, `financas`.
+3. **Review API token.** Put the token the bridge issued for its review API in a file on the server, readable by uid 10001 with mode 400. Point `FINANCAS_REVIEW_TOKEN_HOST_FILE` at it; compose mounts it as the `financas_review_token` secret. `FINANCAS_REVIEW_URL` is the bridge's internal address on `financas-review`. The backend refuses to start without a readable token file and never prints the token.
+4. **Scopes and tools.** `[backends.financas]` declares `financas:read` and `financas:write`. `pending_review` uses the default `financas:read`; `confirm_capture` and `discard_capture` need `financas:write`. The public names are `financas_pending_review`, `financas_confirm_capture` and `financas_discard_capture`. The backend checks the write scope again from the assertion.
+5. **The pre-registered client.** Add both financas scopes and the three public names to `[clients.claude]`, restart, then raise the stored maximum, or narrowing leaves financas out:
+
+```sh
+mcp-gateway auth set-scopes --config /etc/mcp-gateway/gateway.toml \
+  --auth-db /data/auth/auth.db --client-id <id> \
+  --max-scopes training:read,financas:read,financas:write
+```
+
+Add the brain scopes to that list when the brain is configured too. A client without `financas:write` sees only `financas_pending_review`; the write tools get the same answer as a tool that does not exist.
+
+**Check.** Through the private listener (section 7), call `financas_pending_review`. The answer lists the pending captures, or says that none are waiting. A `POST /mcp` to `financas-mcp-http` without the assertion answers 401; the compose example uses that as the service's healthcheck, because the image's own healthcheck is the gateway's `/health` on port 8080. The write tools act only after the owner's explicit yes in the conversation, for that capture and those fields.

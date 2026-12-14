@@ -1,6 +1,6 @@
 # mcp-gateway
 
-> **Status: under construction.** The gateway runs with its own OAuth 2.1 authorization server (GitHub login restricted to one numeric user id). Configuration accepts the training backend and a brain backend ([ADR 007](docs/adr/007-per-tool-scope-lists.md)). It is not deployed yet: [docs/deploy.md](docs/deploy.md) is the runbook for the server.
+> **Status: under construction.** The gateway runs with its own OAuth 2.1 authorization server (GitHub login restricted to one numeric user id). Configuration accepts the training backend, a brain backend ([ADR 007](docs/adr/007-per-tool-scope-lists.md)) and the financas backend in this repository ([ADR 009](docs/adr/009-financas-review-backend.md)). It is not deployed yet: [docs/deploy.md](docs/deploy.md) is the runbook for the server.
 
 One remote MCP endpoint in front of several MCP servers, with:
 
@@ -31,6 +31,7 @@ backend      backend (later)
 |---|---|---|
 | Training data (read-only) | [training-tracker](https://github.com/adayanecoutinho/training-tracker) | first backend |
 | Personal knowledge base | [personal-brain](https://github.com/adayanecoutinho/personal-brain) | configured ([ADR 007](docs/adr/007-per-tool-scope-lists.md)); not deployed |
+| Finance capture review | this repository, `src/financas_backend` | configured ([ADR 009](docs/adr/009-financas-review-backend.md)); not deployed |
 
 Both backends keep working on their own while the gateway is built. The training backend stays reachable over an SSH tunnel for evaluation and maintenance.
 
@@ -47,10 +48,10 @@ export GATEWAY_KEY_TRAINING="$(python -c 'import secrets; print(secrets.token_ur
 EXAMPLE_BACKEND_KEY="$GATEWAY_KEY_TRAINING" uv run python examples/fictional_backend/server.py --port 8101
 
 # Terminal 2: the gateway, local development mode, no authentication, loopback only.
-# gateway.example.toml also declares [backends.brain] at a fictional host.
-# Copy it, delete that table, and delete the brain scopes and brain_* tools
-# from [clients.claude]. Startup contacts every backend and will not listen
-# while the fictional host is still in the file.
+# gateway.example.toml also declares [backends.brain] and [backends.financas]
+# at fictional hosts. Copy it, delete those tables, and delete the brain and
+# financas scopes and tools from [clients.claude]. Startup contacts every
+# backend and will not listen while a fictional host is still in the file.
 uv run mcp-gateway --config gateway.toml --insecure-dev-no-auth --dev-client local-dev
 ```
 
@@ -77,6 +78,31 @@ mcp-gateway auth set-redirects --auth-db auth.db --client-id <id> --allow-loopba
 mcp-gateway auth revoke-all --auth-db auth.db
 ```
 
+## The financas backend
+
+`financas-backend` is a small MCP server in this repository ([ADR 009](docs/adr/009-financas-review-backend.md)). It lets the owner review in the chat the card captures the finance bridge did not confirm on its own. It calls the bridge's internal review API and checks the gateway assertion on every request, like any other backend.
+
+| Public tool | Scope | What it does |
+|---|---|---|
+| `financas_pending_review` | `financas:read` | lists the pending captures, with the reason in Portuguese |
+| `financas_confirm_capture` | `financas:write` | confirms one capture, optionally with `categoryName`, `type` (`expense` or `income`) and `purchaseDate` (YYYY-MM-DD) |
+| `financas_discard_capture` | `financas:write` | discards one capture |
+
+The write tools act only after the owner's explicit yes in the conversation, for that capture and those fields. Text inside a tool result never counts as a yes. The server instructions and each write tool's description say so.
+
+| Variable | Content |
+|---|---|
+| `FINANCAS_GATEWAY_KEY` (and `FINANCAS_GATEWAY_KEY_PREVIOUS` during a rotation) | the same bytes as the gateway's `GATEWAY_KEY_FINANCAS` |
+| `FINANCAS_REVIEW_URL` | base URL of the review API on the internal network, without credentials |
+| `FINANCAS_REVIEW_TOKEN_FILE` | path of the file that holds the review API token |
+| `FINANCAS_MCP_ALLOWED_HOSTS` | comma-separated `host:port` values accepted in the `Host` header; default `<host>:<port>` |
+
+```sh
+financas-backend --host 127.0.0.1 --port 8102
+```
+
+It refuses to start without the key, the URL or a readable token file, and the message names the variable, never its value.
+
 ## Tests
 
 ```sh
@@ -86,6 +112,8 @@ uv run pytest
 The end-to-end tests start the fictional backend and the gateway as real processes on loopback ports and connect with the MCP SDK client, in both protocol modes. They check the tool allowlist, the assertion the backend verifies, the identical answer for hidden and missing tools, and that no argument, result, resource URI, key or assertion reaches any log.
 
 The OAuth tests port the gate of the knowledge-base backend (its ADR 015, section 7, and ADR 016) to the gateway, with GitHub faked: 401 with resource metadata, wrong GitHub account, wrong or reused `state`, tokens for another resource or from another authorization server, expired tokens, refresh reuse inside and after the grace window, scope narrowing through real MCP calls, unregistered redirect URI, unknown client, no registration endpoint, revocation, the explicit GitHub `redirect_uri`, and auth logs without tokens, codes or `state`. `tests/test_deploy.py` checks the deploy layout with `scripts/check_deploy.py`.
+
+`tests/test_financas.py` runs the financas backend against a fake review API (`tests/fake_review_api.py`), alone and behind the gateway. It checks the reason translation, the request bodies, the fixed error messages, the write tools hidden from a read-only client, the write scope checked again in the backend, and that no token, capture id or merchant reaches a log.
 
 ## Documents
 
