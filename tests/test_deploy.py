@@ -219,6 +219,9 @@ def test_financas_backend_stays_internal_and_reads_its_token_from_a_file(compose
     assert service["secrets"] == ["financas_review_token"]
     assert "FINANCAS_REVIEW_TOKEN" not in service["environment"]
     assert service["read_only"] is True and service["cap_drop"] == ["ALL"]
+    # Not the image's gateway healthcheck on 8080: this backend has no /health.
+    probe = service["healthcheck"]["test"][-1]
+    assert "127.0.0.1:8000/mcp" in probe and "401" in probe
 
 
 def test_example_compose_holds_no_secret_value(compose):

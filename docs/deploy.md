@@ -184,4 +184,4 @@ mcp-gateway auth set-scopes --config /etc/mcp-gateway/gateway.toml \
 
 Add the brain scopes to that list when the brain is configured too. A client without `financas:write` sees only `financas_pending_review`; the write tools get the same answer as a tool that does not exist.
 
-**Check.** Through the private listener (section 7), call `financas_pending_review`. The answer lists the pending captures, or says that none are waiting. A `POST /mcp` to `financas-mcp-http` without the assertion answers 401. The write tools act only after the owner's explicit yes in the conversation, for that capture and those fields.
+**Check.** Through the private listener (section 7), call `financas_pending_review`. The answer lists the pending captures, or says that none are waiting. A `POST /mcp` to `financas-mcp-http` without the assertion answers 401; the compose example uses that as the service's healthcheck, because the image's own healthcheck is the gateway's `/health` on port 8080. The write tools act only after the owner's explicit yes in the conversation, for that capture and those fields.
