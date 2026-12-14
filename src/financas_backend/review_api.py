@@ -72,6 +72,8 @@ ERROR_CODES = {
     "categoria_obrigatoria": "A ponte precisa da categoria: informe categoryName.",
     "cartao_sem_mapa": "O cartão desta captura não está mapeado na ponte. Confirme na V2.",
     "captura_sem_valor_ou_nome": "A captura não tem valor ou nome. Revise na V2.",
+    "data_da_compra_invalida": "A ponte recusou a data da compra: purchaseDate deve estar no formato "
+                               "AAAA-MM-DD, não pode ser futura nem anterior ao início da sincronização.",
     "captura_nao_pendente": MSG_CONFLICT,
     "possivel_duplicata": "A V2 achou um lançamento parecido: parece duplicata. Confira na V2.",
     "dados_incompletos": "Falta a data da compra ou o sinal de estorno. Se a dona souber a data da "

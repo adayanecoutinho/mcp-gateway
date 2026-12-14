@@ -13,7 +13,7 @@ The bridge exposes an internal review API on the Docker network. This is the con
 - `POST /review/{id}/confirm`, with an optional body `{categoryName?, type?: "expense" | "income", purchaseDate?}`. `purchaseDate` (YYYY-MM-DD) is for old captures without the bridge's own record of the purchase date.
 - `POST /review/{id}/discard`.
 - Every request carries `Authorization: Bearer <token>`.
-- Errors carry `{"error": "<code>"}`. On 400: `tipo_obrigatorio`, `categoria_obrigatoria`, `cartao_sem_mapa`, `captura_sem_valor_ou_nome`. On 409: `captura_nao_pendente`, `possivel_duplicata`, `dados_incompletos`, or `erro_v2:<code>` when the finance app refuses the confirmation.
+- Errors carry `{"error": "<code>"}`. On 400: `tipo_obrigatorio`, `categoria_obrigatoria`, `cartao_sem_mapa`, `captura_sem_valor_ou_nome`, `data_da_compra_invalida` (the date is not YYYY-MM-DD, is in the future or is before the sync start). On 409: `captura_nao_pendente`, `possivel_duplicata`, `dados_incompletos`, or `erro_v2:<code>` when the finance app refuses the confirmation.
 
 `reason` is a code from a closed list: `categoria_incerta`, `cartao_sem_mapa`, `estorno`, `possivel_duplicata`, `comerciante_novo`, `valor_fora_da_faixa`, `limite_diario`, `pronta_para_confirmar`, `dados_incompletos` and `erro_v2:<code>`.
 

@@ -218,6 +218,7 @@ async def test_api_errors_become_fixed_messages(fake_api, status, message):
     (400, "categoria_obrigatoria", "informe categoryName"),
     (400, "cartao_sem_mapa", "não está mapeado na ponte. Confirme na V2"),
     (400, "captura_sem_valor_ou_nome", "não tem valor ou nome"),
+    (400, "data_da_compra_invalida", "não pode ser futura nem anterior ao início da sincronização"),
     (409, "captura_nao_pendente", review_api.MSG_CONFLICT),
     (409, "possivel_duplicata", "parece duplicata. Confira na V2"),
     (409, "dados_incompletos", "confirme de novo com purchaseDate (AAAA-MM-DD)"),
