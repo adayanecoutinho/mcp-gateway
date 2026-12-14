@@ -74,8 +74,20 @@ def test_example_config_is_valid():
     assert brain.default_tool_scopes == ("brain:training:read", "brain:health:read")
     assert brain.key_env == "GATEWAY_KEY_BRAIN"
     claude = config.clients["claude"]
-    assert claude.scopes == frozenset({"training:read", "brain:training:read", "brain:health:read"})
+    assert claude.scopes == frozenset({"training:read", "brain:training:read", "brain:health:read",
+                                       "financas:read", "financas:write"})
     assert {"brain_search", "brain_read_entry", "brain_open_items"} <= claude.tools
+    financas = config.backends["financas"]
+    assert financas.tools == {
+        "pending_review": "financas_pending_review",
+        "confirm_capture": "financas_confirm_capture",
+        "discard_capture": "financas_discard_capture",
+    }
+    assert financas.scopes_for_tool("pending_review") == ("financas:read",)
+    assert financas.scopes_for_tool("confirm_capture") == ("financas:write",)
+    assert financas.scopes_for_tool("discard_capture") == ("financas:write",)
+    assert financas.key_env == "GATEWAY_KEY_FINANCAS"
+    assert set(financas.tools.values()) <= claude.tools
 
 
 def test_collision_in_public_names_is_refused():

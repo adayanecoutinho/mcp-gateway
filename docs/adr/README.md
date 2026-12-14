@@ -12,3 +12,4 @@ Each ADR records one decision: the context, what was decided, the alternatives c
 | [006](006-own-authorization-server-and-shared-github-login.md) | Own authorization server, reusing an existing GitHub OAuth App for login | Proposed, amended |
 | [007](007-per-tool-scope-lists.md) | Per-tool any-of scope lists, so one backend can require different scopes | Proposed |
 | [008](008-per-client-loopback-redirect-uris.md) | Per-client loopback redirect URIs for local agents (RFC 8252 §7.3) | Proposed |
+| [009](009-financas-review-backend.md) | Financas backend: an MCP adapter in front of the bridge's review API | Proposed |

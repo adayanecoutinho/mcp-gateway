@@ -3,7 +3,7 @@
 > **Partly implemented.** Decisions are in [docs/adr](docs/adr/README.md).
 >
 > - **Implemented:** authorization server, MCP edge, policy, router, backend clients with the signed assertion, audit, `/health`, a local development mode and a private listener without authentication.
-> - **Not yet:** the deploy ([docs/deploy.md](docs/deploy.md)). A second backend is accepted in configuration ([ADR 007](docs/adr/007-per-tool-scope-lists.md)); the brain service itself is not deployed.
+> - **Not yet:** the deploy ([docs/deploy.md](docs/deploy.md)). A second backend is accepted in configuration ([ADR 007](docs/adr/007-per-tool-scope-lists.md)); the brain service itself is not deployed. The financas backend ([ADR 009](docs/adr/009-financas-review-backend.md)) is implemented in this repository and not deployed.
 
 ## Components
 
@@ -33,6 +33,7 @@
 | `src/mcp_gateway/auth/app.py` | wiring into the SDK server, and the per-request client view from the token |
 | `scripts/check_deploy.py` | deploy check: only the gateway is routed, the private listener stays private |
 | `examples/fictional_backend/` | a fictional backend that verifies the assertion with the standard library |
+| `src/financas_backend/` | the financas backend ([ADR 009](docs/adr/009-financas-review-backend.md)): an MCP adapter in front of the finance bridge's internal review API, with its own assertion check |
 
 ## Flow of one tool call
 
@@ -62,6 +63,7 @@ Listing (`tools/list`, `resources/list`, `prompts/list`) follows steps 1 to 3, t
 - Backends have no published port and no proxy route. They share an internal network with the gateway only.
 - Secrets (GitHub client secret, allowed user id, token pepper, one assertion key per backend) live in the server environment, never in Git.
 - The training backend also keeps its stdio transport over an SSH tunnel, for evaluation and maintenance.
+- The financas backend runs from the gateway image with its own entrypoint. It joins `mcp-internal` and a network shared only with the finance bridge, and holds the review API token, read from a file. The gateway never holds that token.
 
 ## Not passed through
 

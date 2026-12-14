@@ -34,8 +34,9 @@ prompts = []
 
 # Knowledge-base backend. The host below is fictional; on a server the URL is
 # the internal service, the same kind of address as the training backend.
-# Remove this table and the brain_* names in [clients.claude] to run locally
-# against examples/fictional_backend only: startup contacts every backend.
+# Remove this table, [backends.financas] and the brain_* and financas_* names
+# and scopes in [clients.claude] to run locally against
+# examples/fictional_backend only: startup contacts every backend.
 [backends.brain]
 url = "http://brain.internal.example.invalid:8000/mcp"
 prefix = "brain"
@@ -71,6 +72,29 @@ prompts = []
 # track_items = ["brain:training:write", "brain:health:write"]
 # set_item_status = ["brain:training:write", "brain:health:write"]
 
+# Financas backend (ADR 009): the MCP adapter in this repository
+# (`financas-backend`) in front of the finance bridge's internal review API.
+# The host is fictional; on a server it is the internal service name.
+[backends.financas]
+url = "http://financas.internal.example.invalid:8000/mcp"
+prefix = "financas"
+# Base64url of at least 32 bytes, this backend only. The adapter gets the same
+# bytes in FINANCAS_GATEWAY_KEY.
+key_env = "GATEWAY_KEY_FINANCAS"
+scopes = ["financas:read", "financas:write"]
+# Listing pending captures needs read; confirming or discarding needs write.
+default_tool_scopes = ["financas:read"]
+timeout_seconds = 30
+# Public names: financas_pending_review, financas_confirm_capture and
+# financas_discard_capture. The write tools act only after the owner's
+# explicit yes in the conversation (the backend's instructions say so).
+tools = ["pending_review", "confirm_capture", "discard_capture"]
+prompts = []
+
+[backends.financas.tool_scopes]
+confirm_capture = ["financas:write"]
+discard_capture = ["financas:write"]
+
 # A pre-registered client: its maximum scopes and its allowlist of public names.
 [clients.local-dev]
 scopes = ["training:read"]
@@ -85,9 +109,11 @@ prompts = []
 # The profile of the Claude connector in OAuth mode. `mcp-gateway auth create-client
 # --client claude` links the pre-registered OAuth client to it: a token never gets
 # more than these scopes, and sees only these public names. The two brain read
-# scopes are the maximum for phase 1; write scopes stay off the profile.
+# scopes are the maximum for phase 1; brain write scopes stay off the profile.
+# financas:write is on the profile because the review needs it; a write scope
+# still needs its read scope (ADR 002).
 [clients.claude]
-scopes = ["training:read", "brain:training:read", "brain:health:read"]
+scopes = ["training:read", "brain:training:read", "brain:health:read", "financas:read", "financas:write"]
 tools = [
   "training_session_summary",
   "training_exercise_progression",
@@ -96,5 +122,8 @@ tools = [
   "brain_search",
   "brain_read_entry",
   "brain_open_items",
+  "financas_pending_review",
+  "financas_confirm_capture",
+  "financas_discard_capture",
 ]
 prompts = []
