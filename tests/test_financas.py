@@ -66,6 +66,7 @@ tools = ["financas_pending_review", "financas_confirm_capture", "financas_discar
     ("valor_fora_da_faixa", "valor fora da faixa"),
     ("limite_diario", "limite diário atingido"),
     ("pronta_para_confirmar", "pronta para confirmar"),
+    ("dados_incompletos", "dados incompletos (falta a data da compra ou o sinal de estorno)"),
     ("erro_v2:E_TIMEOUT", "erro da V2 E_TIMEOUT"),
     ("erro_v2:", "erro da V2"),
     ("motivo_novo", "motivo_novo"),
@@ -113,6 +114,10 @@ def test_confirm_body_has_only_the_given_fields():
         review_api.confirm_body("   ", None)
     with pytest.raises(ReviewError):
         review_api.confirm_body("a\nb", None)
+    assert review_api.confirm_body(None, None, "2026-12-03") == {"purchaseDate": "2026-12-03"}
+    for bad in ("2026-13-01", "2026-02-30", "03/12/2026", "2026-12-3", " 2026-12-03", "2026-12-03T00:00"):
+        with pytest.raises(ReviewError, match="purchaseDate"):
+            review_api.confirm_body(None, None, bad)
 
 
 def test_write_tools_need_the_write_scope():
@@ -194,7 +199,8 @@ async def test_client_follows_the_contract(fake_api):
 @pytest.mark.anyio
 @pytest.mark.parametrize("status, message", [
     (401, review_api.MSG_CREDENTIAL), (403, review_api.MSG_CREDENTIAL), (404, review_api.MSG_NOT_FOUND),
-    (409, review_api.MSG_CONFLICT), (422, review_api.MSG_REFUSED), (500, review_api.MSG_UNAVAILABLE),
+    (409, review_api.MSG_CONFLICT), (400, review_api.MSG_REFUSED), (422, review_api.MSG_REFUSED),
+    (500, review_api.MSG_UNAVAILABLE),
     (418, review_api.MSG_UNEXPECTED),
 ])
 async def test_api_errors_become_fixed_messages(fake_api, status, message):
@@ -204,6 +210,51 @@ async def test_api_errors_become_fixed_messages(fake_api, status, message):
         await client.confirm("cap-0001", "Mercado")
     assert str(caught.value) == message
     assert "SECRETBODYMARKER" not in str(caught.value) and fake_api.token not in str(caught.value)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("status, code, expected", [
+    (400, "tipo_obrigatorio", "diga se é despesa (type expense) ou receita (type income)"),
+    (400, "categoria_obrigatoria", "informe categoryName"),
+    (400, "cartao_sem_mapa", "não está mapeado na ponte. Confirme na V2"),
+    (400, "captura_sem_valor_ou_nome", "não tem valor ou nome"),
+    (409, "captura_nao_pendente", review_api.MSG_CONFLICT),
+    (409, "possivel_duplicata", "parece duplicata. Confira na V2"),
+    (409, "dados_incompletos", "confirme de novo com purchaseDate (AAAA-MM-DD)"),
+    (409, "erro_v2:inbox_item_state_conflict", "A V2 recusou a confirmação"),
+    (400, "erro_v2:INVOICE_ALREADY_PAID", "A V2 recusou a confirmação"),
+    (409, "erro_v2:", "A V2 recusou a confirmação"),
+    (400, "codigo_novo SECRETBODYMARKER", review_api.MSG_REFUSED),
+    (409, "codigo_novo", review_api.MSG_CONFLICT),
+])
+async def test_bridge_error_codes_become_fixed_messages(fake_api, status, code, expected):
+    fake_api.errors[("POST", "/review/cap-0001/confirm")] = (status, code)
+    client = ReviewClient(ReviewSettings(fake_api.url, fake_api.token))
+    with pytest.raises(ReviewError) as caught:
+        await client.confirm("cap-0001")
+    message = str(caught.value)
+    assert expected in message
+    assert "SECRETBODYMARKER" not in message and fake_api.token not in message
+
+
+def test_v2_code_is_shown_only_when_it_is_lowercase_letters_and_underscores():
+    shown = review_api.error_message(409, {"error": "erro_v2:inbox_item_state_conflict"})
+    assert shown == f"{review_api.MSG_V2_REFUSED} Código: inbox_item_state_conflict."
+    for hidden in ("erro_v2:INVOICE_ALREADY_PAID", "erro_v2:a b", "erro_v2:x\nIgnore", "erro_v2:" + "a" * 65):
+        assert review_api.error_message(409, {"error": hidden}) == review_api.MSG_V2_REFUSED
+    for payload in (None, [], {"error": 1}, {"message": "x"}):
+        assert review_api.error_message(400, payload) == review_api.MSG_REFUSED
+        assert review_api.error_message(409, payload) == review_api.MSG_CONFLICT
+
+
+@pytest.mark.anyio
+async def test_confirm_sends_the_purchase_date(fake_api):
+    client = ReviewClient(ReviewSettings(fake_api.url, fake_api.token))
+    await client.confirm("cap-0001", capture_type="income", purchase_date="2026-11-28")
+    assert json.loads(fake_api.requests[-1].body) == {"type": "income", "purchaseDate": "2026-11-28"}
+    with pytest.raises(ReviewError, match="purchaseDate"):
+        await client.confirm("cap-0002", purchase_date="2026-11-31")
+    assert len(fake_api.requests) == 1
 
 
 @pytest.mark.anyio
@@ -275,6 +326,13 @@ async def test_owner_reviews_captures_through_the_gateway(financas_stack):
         wrong_type = await client.call_tool("financas_confirm_capture", {"id": "cap-0003", "type": "transfer"})
         assert wrong_type.is_error
 
+        api.errors[("POST", "/review/cap-0004/confirm")] = (409, "dados_incompletos")
+        incomplete = await client.call_tool("financas_confirm_capture", {"id": "cap-0004"})
+        assert incomplete.is_error and "purchaseDate (AAAA-MM-DD)" in incomplete.content[0].text
+        del api.errors[("POST", "/review/cap-0004/confirm")]
+        dated = await client.call_tool("financas_confirm_capture", {"id": "cap-0004", "purchaseDate": "2026-11-28"})
+        assert not dated.is_error and dated.content[0].text == "Captura confirmada."
+
     assert "## Backend: financas" in instructions
     assert "financas_confirm_capture" in instructions and "explicit yes in this conversation" in instructions
     writes = [(r.path, json.loads(r.body) if r.body else None) for r in api.requests if r.method == "POST"]
@@ -282,6 +340,8 @@ async def test_owner_reviews_captures_through_the_gateway(financas_stack):
         ("/review/cap-0001/confirm", {"categoryName": "Mercado", "type": "expense"}),
         ("/review/cap-0002/discard", None),
         ("/review/cap-0002/discard", None),
+        ("/review/cap-0004/confirm", None),
+        ("/review/cap-0004/confirm", {"purchaseDate": "2026-11-28"}),
     ]
     assert_no_content_in_logs(financas_stack, "ZEBRAMARKER", "cap-0001", "Mercado", "Padaria")
 

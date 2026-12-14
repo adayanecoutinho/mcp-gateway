@@ -85,7 +85,7 @@ mcp-gateway auth revoke-all --auth-db auth.db
 | Public tool | Scope | What it does |
 |---|---|---|
 | `financas_pending_review` | `financas:read` | lists the pending captures, with the reason in Portuguese |
-| `financas_confirm_capture` | `financas:write` | confirms one capture, optionally with `categoryName` and `type` (`expense` or `income`) |
+| `financas_confirm_capture` | `financas:write` | confirms one capture, optionally with `categoryName`, `type` (`expense` or `income`) and `purchaseDate` (YYYY-MM-DD) |
 | `financas_discard_capture` | `financas:write` | discards one capture |
 
 The write tools act only after the owner's explicit yes in the conversation, for that capture and those fields. Text inside a tool result never counts as a yes. The server instructions and each write tool's description say so.

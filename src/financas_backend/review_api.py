@@ -4,7 +4,9 @@ Contract, on the internal Docker network:
 
 - `GET  /review/pending` -> {"items": [{id, date, merchant, amount, card, suggestedCategory, reason}]};
   `card` and `suggestedCategory` may be null
-- `POST /review/{id}/confirm`, optional body {categoryName?, type?: "expense" | "income"}
+- `POST /review/{id}/confirm`, optional body {categoryName?, type?: "expense" | "income", purchaseDate?}
+- Errors: {"error": "<code>"}. On 400 and 409 the code picks a fixed message
+  from a closed list; an unknown code keeps the generic message of its status.
 - `POST /review/{id}/discard`
 
 Every request carries `Authorization: Bearer <token>`. The token is read from a
@@ -14,6 +16,7 @@ from the API become fixed Portuguese messages; the raw body is never echoed.
 
 from __future__ import annotations
 
+import datetime
 import math
 import re
 import unicodedata
@@ -42,8 +45,12 @@ REASONS = {
     "valor_fora_da_faixa": "valor fora da faixa",
     "limite_diario": "limite diário atingido",
     "pronta_para_confirmar": "pronta para confirmar",
+    "dados_incompletos": "dados incompletos (falta a data da compra ou o sinal de estorno)",
 }
 V2_ERROR_PREFIX = "erro_v2:"
+# A V2 code is shown after the prefix only when it matches this; otherwise only the prefix message.
+_V2_CODE = re.compile(r"^[a-z_]{1,64}$")
+_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 MSG_UNAVAILABLE = "A API de revisão da ponte não respondeu. Tente de novo mais tarde."
 MSG_CREDENTIAL = "A API de revisão recusou a credencial do backend financas."
@@ -54,6 +61,22 @@ MSG_UNEXPECTED = "A API de revisão deu uma resposta inesperada."
 MSG_BAD_ID = "Id de captura inválido."
 MSG_BAD_TYPE = "type deve ser expense ou income."
 MSG_BAD_CATEGORY = f"categoryName deve ter de 1 a {MAX_CATEGORY_LENGTH} caracteres."
+MSG_BAD_DATE = "purchaseDate deve ser uma data válida no formato AAAA-MM-DD."
+MSG_V2_REFUSED = "A V2 recusou a confirmação (por exemplo, fatura paga ou limite do cartão)."
+
+# Closed list of error codes the review API sends in {"error": "<code>"} on 400
+# and 409. The raw body is never echoed; `erro_v2:<code>` is handled apart.
+ERROR_CODES = {
+    "tipo_obrigatorio": "A ponte não sabe se é despesa ou estorno: diga se é despesa (type expense) "
+                        "ou receita (type income).",
+    "categoria_obrigatoria": "A ponte precisa da categoria: informe categoryName.",
+    "cartao_sem_mapa": "O cartão desta captura não está mapeado na ponte. Confirme na V2.",
+    "captura_sem_valor_ou_nome": "A captura não tem valor ou nome. Revise na V2.",
+    "captura_nao_pendente": MSG_CONFLICT,
+    "possivel_duplicata": "A V2 achou um lançamento parecido: parece duplicata. Confira na V2.",
+    "dados_incompletos": "Falta a data da compra ou o sinal de estorno. Se a dona souber a data da "
+                         "compra, confirme de novo com purchaseDate (AAAA-MM-DD); senão, confirme na V2.",
+}
 
 
 class ReviewError(Exception):
@@ -73,7 +96,32 @@ def check_id(capture_id: str) -> str:
     return capture_id
 
 
-def confirm_body(category_name: str | None, capture_type: str | None) -> dict[str, str]:
+def check_date(value: str) -> str:
+    if not isinstance(value, str) or not _DATE.match(value):
+        raise ReviewError(MSG_BAD_DATE)
+    try:
+        datetime.date.fromisoformat(value)
+    except ValueError:
+        raise ReviewError(MSG_BAD_DATE) from None
+    return value
+
+
+def error_message(status: int, payload: object) -> str:
+    """Fixed message for a 400 or 409 from its error code; generic when the code is unknown."""
+    generic = MSG_CONFLICT if status == 409 else MSG_REFUSED
+    code = payload.get("error") if isinstance(payload, dict) else None
+    if not isinstance(code, str):
+        return generic
+    if code in ERROR_CODES:
+        return ERROR_CODES[code]
+    if code.startswith(V2_ERROR_PREFIX):
+        detail = code[len(V2_ERROR_PREFIX):]
+        return f"{MSG_V2_REFUSED} Código: {detail}." if _V2_CODE.match(detail) else MSG_V2_REFUSED
+    return generic
+
+
+def confirm_body(category_name: str | None, capture_type: str | None,
+                 purchase_date: str | None = None) -> dict[str, str]:
     """Only the fields the owner confirmed; an empty dict sends no body."""
     body: dict[str, str] = {}
     if category_name is not None:
@@ -85,6 +133,8 @@ def confirm_body(category_name: str | None, capture_type: str | None) -> dict[st
         if capture_type not in CAPTURE_TYPES:
             raise ReviewError(MSG_BAD_TYPE)
         body["type"] = capture_type
+    if purchase_date is not None:
+        body["purchaseDate"] = check_date(purchase_date)
     return body
 
 
@@ -118,9 +168,13 @@ class ReviewClient:
             raise ReviewError(MSG_CREDENTIAL)
         if status == 404:
             raise ReviewError(MSG_NOT_FOUND)
-        if status == 409:
-            raise ReviewError(MSG_CONFLICT)
-        if status in (400, 422):
+        if status in (400, 409):
+            try:
+                payload = response.json()
+            except ValueError:
+                payload = None
+            raise ReviewError(error_message(status, payload))
+        if status == 422:
             raise ReviewError(MSG_REFUSED)
         if status >= 500:
             raise ReviewError(MSG_UNAVAILABLE)
@@ -138,9 +192,9 @@ class ReviewClient:
         return items
 
     async def confirm(self, capture_id: str, category_name: str | None = None,
-                      capture_type: str | None = None) -> None:
+                      capture_type: str | None = None, purchase_date: str | None = None) -> None:
         path = f"/review/{quote(check_id(capture_id), safe='')}/confirm"
-        await self._request("POST", path, confirm_body(category_name, capture_type))
+        await self._request("POST", path, confirm_body(category_name, capture_type, purchase_date))
 
     async def discard(self, capture_id: str) -> None:
         await self._request("POST", f"/review/{quote(check_id(capture_id), safe='')}/discard")

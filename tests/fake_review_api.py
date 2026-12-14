@@ -46,6 +46,8 @@ class FakeReviewApi:
     pending: list[dict] = field(default_factory=lambda: [dict(item) for item in PENDING])
     # (method, path) -> status code to answer instead of the normal behaviour.
     statuses: dict[tuple[str, str], int] = field(default_factory=dict)
+    # (method, path) -> (status, error code) answered as {"error": code}, as the bridge does.
+    errors: dict[tuple[str, str], tuple[int, str]] = field(default_factory=dict)
     requests: list[Recorded] = field(default_factory=list)
     server: ThreadingHTTPServer | None = None
 
@@ -76,6 +78,10 @@ class FakeReviewApi:
                                              self.headers.get("Content-Type"), body))
                 if self.headers.get("Authorization") != f"Bearer {api.token}":
                     self._answer(401, {"error": "unauthorized"})
+                    return
+                coded = api.errors.get((self.command, self.path))
+                if coded is not None:
+                    self._answer(coded[0], {"error": coded[1]})
                     return
                 forced = api.statuses.get((self.command, self.path))
                 if forced is not None:
