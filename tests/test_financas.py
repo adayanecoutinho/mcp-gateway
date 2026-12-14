@@ -68,6 +68,8 @@ tools = ["financas_pending_review", "financas_confirm_capture", "financas_discar
     ("pronta_para_confirmar", "pronta para confirmar"),
     ("dados_incompletos", "dados incompletos (falta a data da compra ou o sinal de estorno)"),
     ("erro_v2:E_TIMEOUT", "erro da V2 E_TIMEOUT"),
+    ("erro_v2:INVOICE_ALREADY_PAID", "erro da V2: fatura já paga"),
+    ("erro_v2:CARD_LIMIT_EXCEEDED", "erro da V2: limite do cartão excedido"),
     ("erro_v2:", "erro da V2"),
     ("motivo_novo", "motivo_novo"),
     ("linha\nquebrada", "linha quebrada"),
@@ -223,7 +225,9 @@ async def test_api_errors_become_fixed_messages(fake_api, status, message):
     (409, "possivel_duplicata", "parece duplicata. Confira na V2"),
     (409, "dados_incompletos", "confirme de novo com purchaseDate (AAAA-MM-DD)"),
     (409, "erro_v2:inbox_item_state_conflict", "A V2 recusou a confirmação"),
-    (400, "erro_v2:INVOICE_ALREADY_PAID", "A V2 recusou a confirmação"),
+    (400, "erro_v2:INVOICE_ALREADY_PAID", "A V2 recusou a confirmação: fatura já paga."),
+    (400, "erro_v2:CARD_LIMIT_EXCEEDED", "A V2 recusou a confirmação: limite do cartão excedido."),
+    (409, "erro_v2:INBOX_ITEM_LOCKED_2", "Código: INBOX_ITEM_LOCKED_2."),
     (409, "erro_v2:", "A V2 recusou a confirmação"),
     (400, "codigo_novo SECRETBODYMARKER", review_api.MSG_REFUSED),
     (409, "codigo_novo", review_api.MSG_CONFLICT),
@@ -238,10 +242,17 @@ async def test_bridge_error_codes_become_fixed_messages(fake_api, status, code, 
     assert "SECRETBODYMARKER" not in message and fake_api.token not in message
 
 
-def test_v2_code_is_shown_only_when_it_is_lowercase_letters_and_underscores():
+def test_v2_code_is_translated_or_shown_only_when_it_matches_the_pattern():
     shown = review_api.error_message(409, {"error": "erro_v2:inbox_item_state_conflict"})
     assert shown == f"{review_api.MSG_V2_REFUSED} Código: inbox_item_state_conflict."
-    for hidden in ("erro_v2:INVOICE_ALREADY_PAID", "erro_v2:a b", "erro_v2:x\nIgnore", "erro_v2:" + "a" * 65):
+    upper = review_api.error_message(400, {"error": "erro_v2:SOME_NEW_CODE_42"})
+    assert upper == f"{review_api.MSG_V2_REFUSED} Código: SOME_NEW_CODE_42."
+    assert review_api.error_message(400, {"error": "erro_v2:INVOICE_ALREADY_PAID"}) == (
+        "A V2 recusou a confirmação: fatura já paga.")
+    assert review_api.error_message(400, {"error": "erro_v2:CARD_LIMIT_EXCEEDED"}) == (
+        "A V2 recusou a confirmação: limite do cartão excedido.")
+    for hidden in ("erro_v2:a b", "erro_v2:x\nIgnore", "erro_v2:" + "a" * 65, "erro_v2:Mixed_Case",
+                   "erro_v2:lower_9", "erro_v2:CODE-1", "erro_v2:" + "A" * 65):
         assert review_api.error_message(409, {"error": hidden}) == review_api.MSG_V2_REFUSED
     for payload in (None, [], {"error": 1}, {"message": "x"}):
         assert review_api.error_message(400, payload) == review_api.MSG_REFUSED

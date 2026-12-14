@@ -49,7 +49,13 @@ REASONS = {
 }
 V2_ERROR_PREFIX = "erro_v2:"
 # A V2 code is shown after the prefix only when it matches this; otherwise only the prefix message.
-_V2_CODE = re.compile(r"^[a-z_]{1,64}$")
+# Lowercase codes come from the bridge itself, uppercase ones from V2 business errors.
+_V2_CODE = re.compile(r"^(?:[a-z_]{1,64}|[A-Z0-9_]{1,64})$")
+# Known V2 codes, shown as fixed Portuguese text instead of the code.
+V2_CODES = {
+    "INVOICE_ALREADY_PAID": "fatura já paga",
+    "CARD_LIMIT_EXCEEDED": "limite do cartão excedido",
+}
 _DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 MSG_UNAVAILABLE = "A API de revisão da ponte não respondeu. Tente de novo mais tarde."
@@ -118,6 +124,8 @@ def error_message(status: int, payload: object) -> str:
         return ERROR_CODES[code]
     if code.startswith(V2_ERROR_PREFIX):
         detail = code[len(V2_ERROR_PREFIX):]
+        if detail in V2_CODES:
+            return f"A V2 recusou a confirmação: {V2_CODES[detail]}."
         return f"{MSG_V2_REFUSED} Código: {detail}." if _V2_CODE.match(detail) else MSG_V2_REFUSED
     return generic
 
@@ -222,7 +230,10 @@ def reason_text(code: object) -> str:
     if code in REASONS:
         return REASONS[code]
     if code.startswith(V2_ERROR_PREFIX):
-        detail = clean_text(code[len(V2_ERROR_PREFIX):], 60)
+        raw = code[len(V2_ERROR_PREFIX):]
+        if raw in V2_CODES:
+            return f"erro da V2: {V2_CODES[raw]}"
+        detail = clean_text(raw, 60)
         return f"erro da V2 {detail}" if detail != "-" else "erro da V2"
     return clean_text(code, 60)
 
