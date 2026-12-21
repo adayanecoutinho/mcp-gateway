@@ -1,6 +1,6 @@
 # mcp-gateway
 
-> **Status: under construction.** The gateway runs with its own OAuth 2.1 authorization server (GitHub login restricted to one numeric user id). Configuration accepts the training backend, a brain backend ([ADR 007](docs/adr/007-per-tool-scope-lists.md)) and the financas backend in this repository ([ADR 009](docs/adr/009-financas-review-backend.md)). It is not deployed yet: [docs/deploy.md](docs/deploy.md) is the runbook for the server.
+> **Status: in production.** The gateway runs with its own OAuth 2.1 authorization server (GitHub login restricted to one numeric user id), in front of three backends: training, the knowledge base ([ADR 007](docs/adr/007-per-tool-scope-lists.md)) and the financas backend in this repository ([ADR 009](docs/adr/009-financas-review-backend.md)). [docs/deploy.md](docs/deploy.md) is the runbook for the server.
 
 One remote MCP endpoint in front of several MCP servers, with:
 
@@ -22,18 +22,18 @@ Claude app (web, desktop, phone)
    |            |      one signed identity assertion per backend
    v            v
 training     knowledge base
-backend      backend (later)
+backend      backend
 ```
 
 ## Backends
 
 | Backend | Repository | When |
 |---|---|---|
-| Training data (read-only) | [training-tracker](https://github.com/adayanecoutinho/training-tracker) | first backend |
-| Personal knowledge base | [personal-brain](https://github.com/adayanecoutinho/personal-brain) | configured ([ADR 007](docs/adr/007-per-tool-scope-lists.md)); not deployed |
-| Finance capture review | this repository, `src/financas_backend` | configured ([ADR 009](docs/adr/009-financas-review-backend.md)); not deployed |
+| Training data (read-only) | [training-tracker](https://github.com/adayanecoutinho/training-tracker) | in production; first backend |
+| Personal knowledge base | [personal-brain](https://github.com/adayanecoutinho/personal-brain) | in production, deployed on 2026-12-10 and 2026-12-11 ([ADR 007](docs/adr/007-per-tool-scope-lists.md)) |
+| Finance capture review | this repository, `src/financas_backend` | in production ([ADR 009](docs/adr/009-financas-review-backend.md)) |
 
-Both backends keep working on their own while the gateway is built. The training backend stays reachable over an SSH tunnel for evaluation and maintenance.
+Every backend is reached only through the gateway. The training backend's direct SSH path was removed on 2026-12-17: evaluation now goes through the gateway with its own OAuth client, limited to reading training data.
 
 ## Run it locally
 

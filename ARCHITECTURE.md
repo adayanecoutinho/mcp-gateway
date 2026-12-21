@@ -1,9 +1,9 @@
 # Architecture
 
-> **Partly implemented.** Decisions are in [docs/adr](docs/adr/README.md).
+> **In production.** Decisions are in [docs/adr](docs/adr/README.md).
 >
 > - **Implemented:** authorization server, MCP edge, policy, router, backend clients with the signed assertion, audit, `/health`, a local development mode and a private listener without authentication.
-> - **Not yet:** the deploy ([docs/deploy.md](docs/deploy.md)). A second backend is accepted in configuration ([ADR 007](docs/adr/007-per-tool-scope-lists.md)); the brain service itself is not deployed. The financas backend ([ADR 009](docs/adr/009-financas-review-backend.md)) is implemented in this repository and not deployed.
+> - **Deployed:** the gateway ([docs/deploy.md](docs/deploy.md)) in front of the training backend, the knowledge-base backend ([ADR 007](docs/adr/007-per-tool-scope-lists.md)) and the financas backend in this repository ([ADR 009](docs/adr/009-financas-review-backend.md)).
 
 ## Components
 
@@ -62,7 +62,7 @@ Listing (`tools/list`, `resources/list`, `prompts/list`) follows steps 1 to 3, t
 - The gateway is the only container with a public route, on its own subdomain (`gateway.example.invalid` in examples; the real host lives in configuration), on port 443.
 - Backends have no published port and no proxy route. They share an internal network with the gateway only.
 - Secrets (GitHub client secret, allowed user id, token pepper, one assertion key per backend) live in the server environment, never in Git.
-- The training backend also keeps its stdio transport over an SSH tunnel, for evaluation and maintenance.
+- The training backend has no direct path from outside. Its SSH path was removed on 2026-12-17; evaluation goes through the gateway with its own OAuth client, limited to reading training data.
 - The financas backend runs from the gateway image with its own entrypoint. It joins `mcp-internal` and a network shared only with the finance bridge, and holds the review API token, read from a file. The gateway never holds that token.
 
 ## Not passed through

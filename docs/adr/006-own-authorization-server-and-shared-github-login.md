@@ -1,6 +1,6 @@
 # 006. Own authorization server, reusing the knowledge-base backend's GitHub OAuth App for login
 
-- **Status:** Proposed, amended
+- **Status:** Accepted, amended
 - **Date:** 2026-12-09
 - **Amended:** 2026-12-09, implementation details (see the last section)
 
@@ -24,7 +24,7 @@ The owner decided (2026-12-09) to reuse that backend's GitHub OAuth App for the 
 - **Explicit `redirect_uri`.** The gateway always sends its own callback as `redirect_uri`, both in the authorization request and in the code exchange. Without it, GitHub would use the first callback, which belongs to the other service. The knowledge-base backend already sends its callback explicitly.
 - **Wildcard matching off** for the new callback. It would not help anyway: the gateway host is a sibling of the other host, not a subdomain of it.
 - **Same identity rule.** Only one numeric GitHub user id is allowed. The login name is not checked. The GitHub token is used once to read the id and is never stored.
-- **Pre-registered client only.** No dynamic client registration endpoint and no Client ID Metadata Document. The client's redirect is fixed to Claude's callback.
+- **Pre-registered client only.** No dynamic client registration endpoint and no Client ID Metadata Document. The client's redirect is fixed to Claude's callback. [ADR 008](008-per-client-loopback-redirect-uris.md) later allowed a per-client loopback redirect for local agents.
 
 ## Alternatives considered
 

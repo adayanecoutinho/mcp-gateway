@@ -1,6 +1,6 @@
 # 008. Per-client loopback redirect URIs for local agents
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-12
 
 ## Context
