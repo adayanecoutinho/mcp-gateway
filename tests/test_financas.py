@@ -73,6 +73,12 @@ tools = ["financas_pending_review", "financas_confirm_capture", "financas_discar
     ("duplicata_na_fila", "parece duplicada na fila"),
     ("destino_ambiguo", "combina com mais de um cartão ou conta"),
     ("erro_v2:E_TIMEOUT", "erro da V2 E_TIMEOUT"),
+    ("erro_v2:confirmacao_sem_resposta",
+     "a V2 não respondeu ao confirm da ponte e a ponte não tenta de novo: "
+     "confira na V2 se o lançamento entrou antes de confirmar"),
+    ("erro_v2:lancamentos_indisponiveis",
+     "a ponte não conseguiu ler os lançamentos da V2 para checar duplicatas: "
+     "ficou pendente por segurança"),
     ("erro_v2:INVOICE_ALREADY_PAID", "erro da V2: fatura já paga"),
     ("erro_v2:CARD_LIMIT_EXCEEDED", "erro da V2: limite do cartão excedido"),
     ("erro_v2:", "erro da V2"),
@@ -234,6 +240,8 @@ async def test_api_errors_become_fixed_messages(fake_api, status, message):
     (400, "erro_v2:INVOICE_ALREADY_PAID", "A V2 recusou a confirmação: fatura já paga."),
     (400, "erro_v2:CARD_LIMIT_EXCEEDED", "A V2 recusou a confirmação: limite do cartão excedido."),
     (409, "erro_v2:INBOX_ITEM_LOCKED_2", "Código: INBOX_ITEM_LOCKED_2."),
+    (409, "erro_v2:confirmacao_sem_resposta", "Confira na V2 se o lançamento já entrou antes de confirmar."),
+    (409, "erro_v2:lancamentos_indisponiveis", "A captura segue pendente"),
     (409, "erro_v2:", "A V2 recusou a confirmação"),
     (400, "codigo_novo SECRETBODYMARKER", review_api.MSG_REFUSED),
     (409, "codigo_novo", review_api.MSG_CONFLICT),
@@ -260,6 +268,17 @@ def test_new_reason_codes_are_not_error_codes_for_the_generic_fallback():
                  "duplicata_na_fila"):
         assert review_api.error_message(409, {"error": code}) == review_api.MSG_CONFLICT
         assert review_api.error_message(400, {"error": code}) == review_api.MSG_REFUSED
+
+
+def test_bridge_v2_codes_have_fixed_text_and_other_v2_codes_keep_the_generic_one():
+    for code in review_api.V2_BRIDGE_REASONS:
+        message = review_api.error_message(409, {"error": f"erro_v2:{code}"})
+        assert message == review_api.V2_BRIDGE_ERRORS[code]
+        assert code not in message and review_api.MSG_V2_REFUSED not in message
+        assert code not in review_api.reason_text(f"erro_v2:{code}")
+    assert review_api.error_message(409, {"error": "erro_v2:outro_codigo"}) == (
+        f"{review_api.MSG_V2_REFUSED} Código: outro_codigo.")
+    assert review_api.reason_text("erro_v2:outro_codigo") == "erro da V2 outro_codigo"
 
 
 def test_v2_code_is_translated_or_shown_only_when_it_matches_the_pattern():

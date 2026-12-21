@@ -61,6 +61,20 @@ V2_CODES = {
     "INVOICE_ALREADY_PAID": "fatura já paga",
     "CARD_LIMIT_EXCEEDED": "limite do cartão excedido",
 }
+# Bridge-side `erro_v2:<code>` reasons: not a V2 refusal, so they get their own text
+# in the pending list and, if a confirm ever returns one, their own error message.
+V2_BRIDGE_REASONS = {
+    "confirmacao_sem_resposta": "a V2 não respondeu ao confirm da ponte e a ponte não tenta de novo: "
+                                "confira na V2 se o lançamento entrou antes de confirmar",
+    "lancamentos_indisponiveis": "a ponte não conseguiu ler os lançamentos da V2 para checar "
+                                 "duplicatas: ficou pendente por segurança",
+}
+V2_BRIDGE_ERRORS = {
+    "confirmacao_sem_resposta": "A V2 não respondeu a um confirm anterior da ponte, que não tenta de "
+                                "novo. Confira na V2 se o lançamento já entrou antes de confirmar.",
+    "lancamentos_indisponiveis": "A ponte não conseguiu ler os lançamentos da V2 para checar duplicatas. "
+                                 "A captura segue pendente; tente de novo mais tarde ou confira na V2.",
+}
 _DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 MSG_UNAVAILABLE = "A API de revisão da ponte não respondeu. Tente de novo mais tarde."
@@ -133,6 +147,8 @@ def error_message(status: int, payload: object) -> str:
         return ERROR_CODES[code]
     if code.startswith(V2_ERROR_PREFIX):
         detail = code[len(V2_ERROR_PREFIX):]
+        if detail in V2_BRIDGE_ERRORS:
+            return V2_BRIDGE_ERRORS[detail]
         if detail in V2_CODES:
             return f"A V2 recusou a confirmação: {V2_CODES[detail]}."
         return f"{MSG_V2_REFUSED} Código: {detail}." if _V2_CODE.match(detail) else MSG_V2_REFUSED
@@ -240,6 +256,8 @@ def reason_text(code: object) -> str:
         return REASONS[code]
     if code.startswith(V2_ERROR_PREFIX):
         raw = code[len(V2_ERROR_PREFIX):]
+        if raw in V2_BRIDGE_REASONS:
+            return V2_BRIDGE_REASONS[raw]
         if raw in V2_CODES:
             return f"erro da V2: {V2_CODES[raw]}"
         detail = clean_text(raw, 60)
