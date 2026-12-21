@@ -46,6 +46,11 @@ REASONS = {
     "limite_diario": "limite diário atingido",
     "pronta_para_confirmar": "pronta para confirmar",
     "dados_incompletos": "dados incompletos (falta a data da compra ou o sinal de estorno)",
+    "reembolso_ou_recebimento": "parece reembolso ou dinheiro recebido",
+    "parcelamento": "compra parcelada",
+    "lancamento_ja_registrado": "já existe lançamento igual",
+    "duplicata_na_fila": "parece duplicada na fila",
+    "destino_ambiguo": "combina com mais de um cartão ou conta",
 }
 V2_ERROR_PREFIX = "erro_v2:"
 # A V2 code is shown after the prefix only when it matches this; otherwise only the prefix message.
@@ -84,6 +89,10 @@ ERROR_CODES = {
     "possivel_duplicata": "A V2 achou um lançamento parecido: parece duplicata. Confira na V2.",
     "dados_incompletos": "Falta a data da compra ou o sinal de estorno. Se a dona souber a data da "
                          "compra, confirme de novo com purchaseDate (AAAA-MM-DD); senão, confirme na V2.",
+    # The bridge's confirm body has no field to pick the card, so the owner picks it in V2.
+    "destino_ambiguo": "A captura combina com mais de um cartão ou conta mapeado na ponte, e o confirm "
+                       "da ponte não aceita escolher o cartão. Peça à dona que escolha o cartão e "
+                       "confirme na V2.",
 }
 
 

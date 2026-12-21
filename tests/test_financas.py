@@ -67,6 +67,11 @@ tools = ["financas_pending_review", "financas_confirm_capture", "financas_discar
     ("limite_diario", "limite diário atingido"),
     ("pronta_para_confirmar", "pronta para confirmar"),
     ("dados_incompletos", "dados incompletos (falta a data da compra ou o sinal de estorno)"),
+    ("reembolso_ou_recebimento", "parece reembolso ou dinheiro recebido"),
+    ("parcelamento", "compra parcelada"),
+    ("lancamento_ja_registrado", "já existe lançamento igual"),
+    ("duplicata_na_fila", "parece duplicada na fila"),
+    ("destino_ambiguo", "combina com mais de um cartão ou conta"),
     ("erro_v2:E_TIMEOUT", "erro da V2 E_TIMEOUT"),
     ("erro_v2:INVOICE_ALREADY_PAID", "erro da V2: fatura já paga"),
     ("erro_v2:CARD_LIMIT_EXCEEDED", "erro da V2: limite do cartão excedido"),
@@ -224,6 +229,7 @@ async def test_api_errors_become_fixed_messages(fake_api, status, message):
     (409, "captura_nao_pendente", review_api.MSG_CONFLICT),
     (409, "possivel_duplicata", "parece duplicata. Confira na V2"),
     (409, "dados_incompletos", "confirme de novo com purchaseDate (AAAA-MM-DD)"),
+    (409, "destino_ambiguo", "Peça à dona que escolha o cartão e confirme na V2."),
     (409, "erro_v2:inbox_item_state_conflict", "A V2 recusou a confirmação"),
     (400, "erro_v2:INVOICE_ALREADY_PAID", "A V2 recusou a confirmação: fatura já paga."),
     (400, "erro_v2:CARD_LIMIT_EXCEEDED", "A V2 recusou a confirmação: limite do cartão excedido."),
@@ -240,6 +246,20 @@ async def test_bridge_error_codes_become_fixed_messages(fake_api, status, code, 
     message = str(caught.value)
     assert expected in message
     assert "SECRETBODYMARKER" not in message and fake_api.token not in message
+
+
+def test_ambiguous_card_message_says_why_the_card_cannot_be_picked_here():
+    message = review_api.error_message(409, {"error": "destino_ambiguo"})
+    assert message == review_api.ERROR_CODES["destino_ambiguo"]
+    assert "mais de um cartão" in message and "não aceita escolher o cartão" in message
+    assert message != review_api.MSG_CONFLICT
+
+
+def test_new_reason_codes_are_not_error_codes_for_the_generic_fallback():
+    for code in ("reembolso_ou_recebimento", "parcelamento", "lancamento_ja_registrado",
+                 "duplicata_na_fila"):
+        assert review_api.error_message(409, {"error": code}) == review_api.MSG_CONFLICT
+        assert review_api.error_message(400, {"error": code}) == review_api.MSG_REFUSED
 
 
 def test_v2_code_is_translated_or_shown_only_when_it_matches_the_pattern():
