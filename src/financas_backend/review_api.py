@@ -46,6 +46,11 @@ REASONS = {
     "limite_diario": "limite diário atingido",
     "pronta_para_confirmar": "pronta para confirmar",
     "dados_incompletos": "dados incompletos (falta a data da compra ou o sinal de estorno)",
+    "reembolso_ou_recebimento": "parece reembolso ou dinheiro recebido",
+    "parcelamento": "compra parcelada",
+    "lancamento_ja_registrado": "já existe lançamento igual",
+    "duplicata_na_fila": "parece duplicada na fila",
+    "destino_ambiguo": "combina com mais de um cartão ou conta",
 }
 V2_ERROR_PREFIX = "erro_v2:"
 # A V2 code is shown after the prefix only when it matches this; otherwise only the prefix message.
@@ -55,6 +60,20 @@ _V2_CODE = re.compile(r"^(?:[a-z_]{1,64}|[A-Z0-9_]{1,64})$")
 V2_CODES = {
     "INVOICE_ALREADY_PAID": "fatura já paga",
     "CARD_LIMIT_EXCEEDED": "limite do cartão excedido",
+}
+# Bridge-side `erro_v2:<code>` reasons: not a V2 refusal, so they get their own text
+# in the pending list and, if a confirm ever returns one, their own error message.
+V2_BRIDGE_REASONS = {
+    "confirmacao_sem_resposta": "a V2 não respondeu ao confirm da ponte e a ponte não tenta de novo: "
+                                "confira na V2 se o lançamento entrou antes de confirmar",
+    "lancamentos_indisponiveis": "a ponte não conseguiu ler os lançamentos da V2 para checar "
+                                 "duplicatas: ficou pendente por segurança",
+}
+V2_BRIDGE_ERRORS = {
+    "confirmacao_sem_resposta": "A V2 não respondeu a um confirm anterior da ponte, que não tenta de "
+                                "novo. Confira na V2 se o lançamento já entrou antes de confirmar.",
+    "lancamentos_indisponiveis": "A ponte não conseguiu ler os lançamentos da V2 para checar duplicatas. "
+                                 "A captura segue pendente; tente de novo mais tarde ou confira na V2.",
 }
 _DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
@@ -84,6 +103,10 @@ ERROR_CODES = {
     "possivel_duplicata": "A V2 achou um lançamento parecido: parece duplicata. Confira na V2.",
     "dados_incompletos": "Falta a data da compra ou o sinal de estorno. Se a dona souber a data da "
                          "compra, confirme de novo com purchaseDate (AAAA-MM-DD); senão, confirme na V2.",
+    # The bridge's confirm body has no field to pick the card, so the owner picks it in V2.
+    "destino_ambiguo": "A captura combina com mais de um cartão ou conta mapeado na ponte, e o confirm "
+                       "da ponte não aceita escolher o cartão. Peça à dona que escolha o cartão e "
+                       "confirme na V2.",
 }
 
 
@@ -124,6 +147,8 @@ def error_message(status: int, payload: object) -> str:
         return ERROR_CODES[code]
     if code.startswith(V2_ERROR_PREFIX):
         detail = code[len(V2_ERROR_PREFIX):]
+        if detail in V2_BRIDGE_ERRORS:
+            return V2_BRIDGE_ERRORS[detail]
         if detail in V2_CODES:
             return f"A V2 recusou a confirmação: {V2_CODES[detail]}."
         return f"{MSG_V2_REFUSED} Código: {detail}." if _V2_CODE.match(detail) else MSG_V2_REFUSED
@@ -231,6 +256,8 @@ def reason_text(code: object) -> str:
         return REASONS[code]
     if code.startswith(V2_ERROR_PREFIX):
         raw = code[len(V2_ERROR_PREFIX):]
+        if raw in V2_BRIDGE_REASONS:
+            return V2_BRIDGE_REASONS[raw]
         if raw in V2_CODES:
             return f"erro da V2: {V2_CODES[raw]}"
         detail = clean_text(raw, 60)
