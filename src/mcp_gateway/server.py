@@ -78,19 +78,29 @@ def build_server(resolve_view: ViewResolver, backends: dict[str, BackendClient],
 
     async def forward(view: ClientView, *, backend: str, method: str, tool: str | None,
                       call: Callable[[str], Awaitable[Any]], started: float) -> Any:
+        """Call the backend; a failure answers with the request id and no detail.
+
+        For `tools/call` the failure is a `CallToolResult` with `isError` set,
+        as the MCP specification asks, so the model sees it and can recover.
+        Other methods fail with a JSON-RPC internal error. A result the
+        backend itself marked `isError` is returned unchanged.
+        """
         request_id = _request_id()
         outcome = "ok"
         try:
             return await call(request_id)
         except BackendTimeout:
             outcome = "timeout"
-            raise MCPError(code=types.INTERNAL_ERROR, message=f"Backend timeout (request {request_id})") from None
+            message = f"Backend timeout (request {request_id})"
         except Exception:  # noqa: BLE001 - the detail stays out of the answer and the log
             outcome = "backend_error"
-            raise MCPError(code=types.INTERNAL_ERROR, message=f"Backend error (request {request_id})") from None
+            message = f"Backend error (request {request_id})"
         finally:
             audit.record(event="mcp.call", client_id=view.client_id, backend=backend, method=method, tool=tool,
                          outcome=outcome, duration_ms=_elapsed_ms(started), request_id=request_id)
+        if method == "tools/call":
+            return types.CallToolResult(content=[types.TextContent(type="text", text=message)], is_error=True)
+        raise MCPError(code=types.INTERNAL_ERROR, message=message)
 
     def deny(view: ClientView, *, method: str, backend: str | None, tool: str | None, started: float) -> None:
         audit.record(event="mcp.call", client_id=view.client_id, backend=backend, method=method, tool=tool,
