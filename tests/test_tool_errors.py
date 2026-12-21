@@ -20,7 +20,7 @@ from mcp import Client
 from mcp.shared.exceptions import MCPError
 
 from conftest import config_text, free_port, new_key, start_backend
-from mcp_gateway.backend import BackendClient, BackendSnapshot
+from mcp_gateway.backend import MODERN_PROTOCOL, BackendClient, BackendSnapshot, call_mode
 from mcp_gateway.catalog import build_catalog
 from mcp_gateway.config import load_backend_keys, parse_config
 from mcp_gateway.policy import ClientView
@@ -173,3 +173,43 @@ async def test_backend_is_error_is_passed_through_end_to_end(tmp_path, mode):
     finally:
         backend.stop()
 
+def test_call_mode_follows_the_negotiated_version():
+    assert call_mode(None) == MODERN_PROTOCOL
+    assert call_mode("2026-07-28") == "2026-07-28"
+    assert call_mode("2025-11-25") == "legacy"
+    assert call_mode("2025-06-18") == "legacy"
+
+
+async def test_discovery_records_the_negotiated_version(tmp_path):
+    key = new_key()
+    backend, port = start_backend(tmp_path, key)
+    try:
+        config = parse_config(tomllib.loads(config_text(port)))
+        [raw] = load_backend_keys(config, {"GATEWAY_KEY_TRAINING": key}).values()
+        client = BackendClient(config.backends["training"], raw)
+        assert client.negotiated_version is None
+        await client.discover("0" * 32)
+        assert client.negotiated_version == "2026-07-28"
+        result = await client.call_tool("cycle_state", {}, subject="local-dev", scopes=["training:read"],
+                                        request_id="1" * 32)
+        assert result.is_error is False
+    finally:
+        backend.stop()
+
+
+async def test_calls_use_the_handshake_when_discovery_negotiated_it(tmp_path):
+    """A backend that negotiated a handshake-era version is called through initialize."""
+    key = new_key()
+    backend, port = start_backend(tmp_path, key)
+    try:
+        config = parse_config(tomllib.loads(config_text(port)))
+        [raw] = load_backend_keys(config, {"GATEWAY_KEY_TRAINING": key}).values()
+        client = BackendClient(config.backends["training"], raw)
+        client.negotiated_version = "2025-11-25"
+        assert call_mode(client.negotiated_version) == "legacy"
+        result = await client.call_tool("cycle_state", {}, subject="local-dev", scopes=["training:read"],
+                                        request_id="2" * 32)
+        assert result.is_error is False
+        assert "refused" not in backend.output()
+    finally:
+        backend.stop()

@@ -17,6 +17,7 @@ import httpx2
 import mcp_types as types
 from mcp.client.client import Client
 from mcp.client.streamable_http import streamable_http_client
+from mcp_types.version import MODERN_PROTOCOL_VERSIONS
 
 from . import assertion
 from .config import BackendConfig
@@ -26,6 +27,20 @@ GATEWAY_SUBJECT = "mcp-gateway"
 MAX_LIST_PAGES = 50
 
 T = TypeVar("T")
+
+
+def call_mode(negotiated: str | None) -> str:
+    """The client mode for calls after discovery negotiated `negotiated`.
+
+    A modern version is pinned as is; a handshake-era version means the
+    backend only speaks the initialize handshake, so calls use "legacy".
+    Before any discovery the modern version is assumed.
+    """
+    if negotiated is None:
+        return MODERN_PROTOCOL
+    if negotiated in MODERN_PROTOCOL_VERSIONS:
+        return negotiated
+    return "legacy"
 
 
 class BackendTimeout(Exception):
@@ -85,6 +100,7 @@ class BackendClient:
     def __init__(self, config: BackendConfig, key: bytes):
         self.config = config
         self._key = key
+        self.negotiated_version: str | None = None
 
     async def _with_client(
         self,
@@ -103,7 +119,7 @@ class BackendClient:
             with anyio.fail_after(timeout):
                 async with httpx2.AsyncClient(auth=auth, timeout=httpx2.Timeout(timeout)) as http:
                     transport = streamable_http_client(self.config.url, http_client=http, terminate_on_close=False)
-                    mode = "auto" if discover else MODERN_PROTOCOL
+                    mode = "auto" if discover else call_mode(self.negotiated_version)
                     async with Client(transport, mode=mode, cache=None) as client:
                         return await op(client)
         except TimeoutError:
@@ -117,6 +133,7 @@ class BackendClient:
         scopes = self.config.discovery_scopes()
 
         async def op(client: Client) -> BackendSnapshot:
+            self.negotiated_version = client.protocol_version
             snapshot = BackendSnapshot(instructions=client.instructions)
             caps = client.server_capabilities
             if caps.tools is not None:
