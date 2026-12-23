@@ -4,6 +4,11 @@
 
 One login in front of several private MCP servers, with separate access rules for each AI client. Each call goes to the backend that has the tool, a client gets only the tools on its list, every backend checks the caller again, and the audit log never holds the content.
 
+<picture>
+  <source media="(max-width: 640px)" srcset="docs/assets/gateway-overview-vertical.svg">
+  <img src="docs/assets/gateway-overview.svg" width="720" alt="I ask in the Claude app, on my phone or computer, with one connection and one login. The mcp-gateway checks who is asking, what this app may use and which service has it, then calls training, knowledge base or finance review. It logs who, what and when, never the content, and answers 401 to a call with no token.">
+</picture>
+
 | Page | Open when |
 |---|---|
 | [Overview](docs/overview.md) | you want the problem, the solution and the results |

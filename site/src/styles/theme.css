@@ -48,8 +48,8 @@
   --gw-note-bg: #f1f5f9;
 }
 
-/* Overview: the only page with a <picture>, or for now an .overview diagram, at the top level. */
-.sl-markdown-content:has(> :is(picture, .overview)) > p:first-child {
+/* Overview: the only page with a <picture> at the top level. */
+.sl-markdown-content:has(> picture) > p:first-child {
   color: var(--sl-color-gray-2);
   font-size: var(--sl-text-xl);
   line-height: 1.5;
@@ -63,14 +63,14 @@
 }
 
 /* Results line: the Overview paragraph with three bold values. */
-.sl-markdown-content:has(> :is(picture, .overview)) > p:has(> strong:nth-of-type(3)) {
+.sl-markdown-content:has(> picture) > p:has(> strong:nth-of-type(3)) {
   padding: 0.75rem 1rem;
   border-radius: 0.5rem;
   background: var(--gw-soft-bg);
   color: var(--gw-soft-text);
   line-height: 1.6;
 }
-.sl-markdown-content:has(> :is(picture, .overview)) > p:has(> strong:nth-of-type(3)) :is(strong, a) {
+.sl-markdown-content:has(> picture) > p:has(> strong:nth-of-type(3)) :is(strong, a) {
   color: inherit;
 }
 

@@ -6,55 +6,10 @@ One login in front of several private MCP servers, with separate access rules fo
 
 Each MCP server needs its own connector, its own login and its own access rules. With several servers holding personal data, that is several places to get access control wrong.
 
-<div class="diagram overview not-content" data-pagefind-ignore tabindex="0" role="region" aria-label="Overview diagram">
-
-```mermaid
----
-config:
-  theme: base
-  fontFamily: "Segoe UI, Arial, sans-serif"
-  themeVariables:
-    fontFamily: "Segoe UI, Arial, sans-serif"
-    fontSize: "15px"
-    primaryColor: "#f1f5f9"
-    primaryBorderColor: "#334155"
-    primaryTextColor: "#0f172a"
-    lineColor: "#64748b"
-    clusterBkg: "#f8fafc"
-    clusterBorder: "#94a3b8"
-    edgeLabelBackground: "#ffffff"
-  flowchart:
-    minNodeWidth: 80
-    curve: basis
-    nodeSpacing: 20
-    rankSpacing: 40
-    padding: 10
----
-flowchart TB
-  accTitle: Overview
-  accDescr: I ask in the Claude app, on phone or computer, with one login. The gateway checks who is asking and what that app may use, then sends the call to the one service that has the tool: training, knowledge base or finance review. It keeps a log of who called what, never the content.
-  me(["<b>I ask</b><br/>on my phone or computer"]):::ext
-  app["<b>Claude app</b><br/>one connection, one login"]:::ext
-  gw["<b>mcp-gateway</b><br/>1. Who is asking?<br/>2. What may this app use?<br/>3. Which service has it?"]:::core
-  log[("<b>Log</b><br/>who, what,<br/>when. Never<br/>the content")]:::store
-  t["<b>Training</b>"]:::ext
-  b["<b>Knowledge<br/>base</b>"]:::ext
-  f["<b>Finance<br/>review</b>"]:::ext
-
-  me ==> app
-  app ==> gw
-  gw --> t
-  gw --> b
-  gw --> f
-  gw -.-> log
-
-  classDef ext fill:#e2e8f0,stroke:#475569,stroke-width:1.5px,color:#0f172a
-  classDef core fill:#f0f9ff,stroke:#0369a1,stroke-width:1.5px,color:#0c4a6e
-  classDef sec fill:#fff1f2,stroke:#be123c,stroke-width:1.5px,color:#4c0519
-  classDef store fill:#eef2ff,stroke:#4338ca,stroke-width:1.5px,color:#1e1b4b
-```
-
-</div>
+<picture>
+  <source media="(max-width: 640px)" srcset="assets/gateway-overview-vertical.svg">
+  <img src="assets/gateway-overview.svg" width="720" alt="I ask in the Claude app, on my phone or computer, with one connection and one login. The mcp-gateway checks who is asking, what this app may use and which service has it, then calls training, knowledge base or finance review. It logs who, what and when, never the content, and answers 401 to a call with no token.">
+</picture>
 
 **403** tests passed in CI · **3** backends in production · **0** test markers found in the logs of fictional calls
 
