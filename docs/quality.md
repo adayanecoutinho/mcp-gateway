@@ -7,7 +7,7 @@ What is tested, what protects the data, and what is not measured. "In CI" means 
 | Check | Result | Source |
 |---|---|---|
 | Automated tests | 403 passed | [CI run](https://github.com/adayanecoutinho/mcp-gateway/actions/runs/50897447151) on commit `be9c128`, 21 December 2026 |
-| Secret scan, full history | 21 commits, no leaks found | same run |
+| Secret scan, full history | 21 commits scanned, no leaks found | same run |
 | Markdown lint | 13 files, 0 issues | same run |
 | Container image | builds, and runs as an unprivileged user | same run |
 
@@ -52,6 +52,7 @@ The components and guarantees are in [Architecture](../ARCHITECTURE.md#guarantee
 ## Known limits
 
 - **One entry point.** If the gateway is down, everything behind it is unreachable through this path.
+- **Only tools and prompts have a list per client.** A client that holds a backend's default scope can read all of that backend's resources and instructions. Instructions and tool descriptions may name tools the client cannot call.
 - **All backends must be up at start.** The gateway reads their tools once and refuses to start if one does not answer. A new tool needs a restart.
 - **`/health` checks only the gateway.** It answers `ok` even when a backend is down.
 - **The rate limit covers the login endpoints, not tool calls.** It lives in memory and resets on restart.

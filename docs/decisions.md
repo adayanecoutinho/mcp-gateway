@@ -22,7 +22,7 @@ Five decisions shaped the gateway. Each one links to its architecture decision r
 - **Trade-off.** Every backend has to implement the check, and each key exists in two places. With a shared key, a compromised backend could forge assertions for itself, though not for the others.
 - **Consequence.** Each backend checks identity and scope again. A leaked training key does not open the knowledge base.
 
-## 3. A tool you may not use looks like a tool that does not exist
+## 3. Calling a tool you may not use is like calling one that does not exist
 
 [ADR 002](adr/002-scopes-per-backend-and-client.md), [ADR 007](adr/007-per-tool-scope-lists.md)
 
