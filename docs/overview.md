@@ -32,18 +32,20 @@ config:
 ---
 flowchart TB
   accTitle: Overview
-  accDescr: I ask in the Claude app, on phone or computer, with one login. The gateway checks who is asking and what that app may use, then sends the call to the one service that has the tool: training or knowledge base. It keeps a log of who called what, never the content.
+  accDescr: I ask in the Claude app, on phone or computer, with one login. The gateway checks who is asking and what that app may use, then sends the call to the one service that has the tool: training, knowledge base or finance review. It keeps a log of who called what, never the content.
   me(["<b>I ask</b><br/>on my phone or computer"]):::ext
   app["<b>Claude app</b><br/>one connection, one login"]:::ext
   gw["<b>mcp-gateway</b><br/>1. Who is asking?<br/>2. What may this app use?<br/>3. Which service has it?"]:::core
   log[("<b>Log</b><br/>who, what,<br/>when. Never<br/>the content")]:::store
   t["<b>Training</b>"]:::ext
   b["<b>Knowledge<br/>base</b>"]:::ext
+  f["<b>Finance<br/>review</b>"]:::ext
 
   me ==> app
   app ==> gw
   gw --> t
   gw --> b
+  gw --> f
   gw -.-> log
 
   classDef ext fill:#e2e8f0,stroke:#475569,stroke-width:1.5px,color:#0f172a
@@ -54,7 +56,7 @@ flowchart TB
 
 </div>
 
-**403** tests passed in CI · **2** backends in production · **0** test markers found in the logs of fictional calls
+**403** tests passed in CI · **3** backends in production · **0** test markers found in the logs of fictional calls
 
 The [tests](quality.md#tests) use fictional backends and a fake GitHub. They show that the rules hold, not how fast or how available the service is: see [what is not measured](quality.md#not-measured).
 
@@ -71,7 +73,7 @@ When an assistant calls a tool, the answer does reach that assistant's model pro
 
 ## Status
 
-In personal use since December 2026. One user. Behind the gateway are the [training data](https://github.com/adayanecoutinho/training-tracker) and the [personal knowledge base](https://github.com/adayanecoutinho/personal-brain).
+In personal use since December 2026. One user. Behind the gateway are the [training data](https://github.com/adayanecoutinho/training-tracker), the [personal knowledge base](https://github.com/adayanecoutinho/personal-brain) and the review of card captures from a finance bridge.
 
 ## Go deeper
 

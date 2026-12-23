@@ -51,3 +51,9 @@ Five decisions shaped the gateway. Each one links to its architecture decision r
 - **Alternatives.** Log the arguments and redact them: a redaction rule misses the next new field. A database table: easier to query, but one more store to protect and back up for one user.
 - **Trade-off.** "What was asked?" cannot be answered, even when it would help to debug. Debugging uses fictional data on a local machine.
 - **Consequence.** Tests send marker words through real calls and fail if one appears in the output of the gateway or the backend.
+
+## Other decisions worth knowing
+
+| Decision | Why | ADR |
+|---|---|---|
+| The finance review is a small MCP server, not code inside the gateway | A plain HTTP API joins the pattern, the gateway never holds its credential, and "every backend checks the assertion" has no exception | [009](adr/009-financas-review-backend.md) |

@@ -18,6 +18,7 @@ The main groups:
 | Area | Tests | What they check |
 |---|---|---|
 | [Loopback redirects](../tests/test_loopback.py) | 112 | accepted and refused redirect addresses, and the login on each loopback host |
+| [Finance review backend](../tests/test_financas.py) | 83 | the review API contract, fixed error messages, read and write scopes |
 | [Units](../tests/test_units.py) | 71 | public names, scope rules, the signed assertion, start-up refusals |
 | [OAuth](../tests/test_oauth.py) | 62 | login, consent, token rotation, revocation, rate limit |
 | [Deploy layout](../tests/test_deploy.py) | 45 | only the gateway is routed, and no secret is in the example files |
@@ -43,7 +44,7 @@ The main groups:
 
 | Fact | Value | Source |
 |---|---|---|
-| Backends in production | 2 | checked on the server, December 2026 |
+| Backends in production | 3 | checked on the server, December 2026 |
 | Copy of the login database | daily, with an off-site copy | checked on the server, December 2026 |
 | Restore of that copy | rehearsed | December 2026 |
 
@@ -67,7 +68,7 @@ The components and guarantees are in [Architecture](../ARCHITECTURE.md#guarantee
 - **`/health` covers only the gateway.** It answers `ok` even when a backend is down.
 - **The rate limit covers the login endpoints, not tool calls.** It lives in memory and resets on restart.
 - **A tool's own error is audited as `ok`.** The gateway records `backend_error` or `timeout` only when the backend fails to answer properly. When a tool answers "not found", the client sees the error, but the log does not.
-- **The "yes" before a write is a rule for the model.** The tool descriptions ask for the owner's explicit approval. The scopes limit which client can call a write tool, but the gateway does not check that the owner said yes.
+- **The "yes" before a write is a rule for the model.** The tool descriptions ask for the owner's explicit approval. The scopes limit which client can call a write tool, but the gateway does not check that the owner said yes ([ADR 009](adr/009-financas-review-backend.md)).
 - **The OAuth code is a copy.** A security fix must be applied here and in the knowledge base ([ADR 006](adr/006-own-authorization-server-and-shared-github-login.md)).
 - **The gateway is not the only way to the personal records.** personal-brain also runs [a separate public service](https://github.com/adayanecoutinho/personal-brain/blob/main/ARCHITECTURE.md), with its own login, over the same records.
 - **One user and one server, by design.**

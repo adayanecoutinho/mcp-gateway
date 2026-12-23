@@ -2,7 +2,7 @@
 
 How a call travels from an AI client to a backend, where access is checked, and what each part keeps. The reasons are in [Key decisions](docs/decisions.md), and every decision in full is in [docs/adr](docs/adr/README.md).
 
-> **In production,** in front of the training backend and the knowledge base. The runbook is [docs/deploy.md](docs/deploy.md).
+> **In production,** in front of the training backend, the knowledge base and the financas backend from this repository. The runbook is [docs/deploy.md](docs/deploy.md).
 
 ## Context
 
@@ -34,19 +34,21 @@ config:
 ---
 flowchart TB
   accTitle: Context
-  accDescr: The owner uses the Claude app, which reaches mcp-gateway with its own OAuth token. The gateway asks GitHub only to confirm the owner's identity. It calls training-tracker and personal-brain with a signed assertion.
+  accDescr: The owner uses the Claude app, which reaches mcp-gateway with its own OAuth token. The gateway asks GitHub only to confirm the owner's identity. It calls training-tracker and personal-brain with a signed assertion, and the finance bridge through an adapter kept in this repository.
   owner(["<b>Owner</b><br/>the only user"]):::ext
   claude["<b>Claude app</b><br/>web, desktop, phone"]:::ext
   gw["<b>mcp-gateway</b><br/>one endpoint: login, scopes,<br/>allowlist, routing, audit"]:::core
   github["<b>GitHub</b><br/>login only"]:::ext
   tt["<b>training-tracker</b><br/>training data<br/>and notes"]:::ext
   pb["<b>personal-brain</b><br/>personal records<br/>with sources"]:::ext
+  bridge["<b>Finance bridge</b><br/>card captures<br/>to review"]:::ext
 
   owner == "asks, approves" ==> claude
   claude == "MCP,<br/>HTTPS + OAuth" ==> gw
   gw -. "checks identity" .-> github
   gw == "MCP + signed<br/>assertion" ==> tt
   gw == "MCP + signed<br/>assertion" ==> pb
+  gw -- "through the<br/>financas adapter" --> bridge
 
   classDef ext fill:#e2e8f0,stroke:#475569,stroke-width:1.5px,color:#0f172a
   classDef core fill:#f0f9ff,stroke:#0369a1,stroke-width:1.5px,color:#0c4a6e
@@ -86,19 +88,21 @@ config:
 ---
 flowchart TB
   accTitle: Containers
-  accDescr: Two containers run from one image. mcp-gateway is the public one, with OAuth, and keeps clients and token digests in auth.db. mcp-gateway-private is started only for tests through an SSH tunnel and uses a static bearer. Both gateways call every backend with a signed assertion.
+  accDescr: Three containers run from one image. mcp-gateway is the public one, with OAuth, and keeps clients and token digests in auth.db. mcp-gateway-private is started only for tests through an SSH tunnel and uses a static bearer. financas-backend turns three tools into calls to the finance bridge. Both gateways call every backend with a signed assertion.
   client["<b>MCP clients</b><br/>Claude app"]:::ext
   pc["<b>Owner's computer</b><br/>tests only"]:::ext
   github["<b>GitHub</b><br/>login only"]:::ext
 
-  subgraph sys["mcp-gateway repository: one image, two containers"]
+  subgraph sys["mcp-gateway repository: one image, three containers"]
     gw["<b>mcp-gateway</b><br/>Python, MCP SDK.<br/>OAuth 2.1 server,<br/>policy, router, audit"]:::sec
     priv["<b>mcp-gateway-private</b><br/>tests only,<br/>static bearer,<br/>same backends"]:::core
     auth[("<b>auth.db</b><br/>SQLite: clients,<br/>token digests")]:::store
+    fin["<b>financas-backend</b><br/>Python, MCP adapter,<br/>3 tools"]:::core
   end
 
   tt["<b>Training backend</b><br/>training-tracker"]:::ext
   pb["<b>brain-gateway</b><br/>personal-brain"]:::ext
+  api["<b>Review API</b><br/>finance bridge"]:::ext
 
   client == "MCP over<br/>HTTPS + OAuth" ==> gw
   pc -- "MCP over<br/>SSH tunnel" --> priv
@@ -106,6 +110,8 @@ flowchart TB
   gw --> auth
   gw == "HTTP +<br/>assertion" ==> tt
   gw == "HTTP +<br/>assertion" ==> pb
+  gw == "HTTP +<br/>assertion" ==> fin
+  fin -- "HTTP + its own<br/>API token" --> api
 
   classDef ext fill:#e2e8f0,stroke:#475569,stroke-width:1.5px,color:#0f172a
   classDef core fill:#f0f9ff,stroke:#0369a1,stroke-width:1.5px,color:#0c4a6e
@@ -118,6 +124,7 @@ flowchart TB
 
 - **mcp-gateway** is the public one. It has the login, the access rules, the routing and the audit log.
 - **mcp-gateway-private** is the same program without OAuth, for tests through an SSH tunnel. It needs a static bearer on every path but `/health`, and it runs only during a test.
+- **financas-backend** is an MCP adapter in front of the finance bridge's internal review API. It has its own assertion check, and only it holds the API token ([ADR 009](docs/adr/009-financas-review-backend.md)).
 - **auth.db** holds clients, pending logins, codes and token digests. Losing it signs every client out and removes the registered clients, which must be created again.
 
 ## Components
@@ -307,7 +314,7 @@ config:
 ---
 flowchart TB
   accTitle: Deployment
-  accDescr: One server. A reverse proxy is the public entry. Of the services shown, it sends MCP traffic only to mcp-gateway. The gateway reaches two backends on an internal network. The private listener is bound to the server's loopback address and reached through an SSH tunnel. The proxy also serves the expiring file links of brain-gateway, which do not carry MCP traffic.
+  accDescr: One server. A reverse proxy is the public entry. Of the services shown, it sends MCP traffic only to mcp-gateway. The gateway reaches three backends on an internal network. The financas backend also joins a second internal network, shared only with the finance bridge. The private listener is bound to the server's loopback address and reached through an SSH tunnel. The proxy also serves the expiring file links of brain-gateway, which do not carry MCP traffic.
   net["<b>Internet</b><br/>MCP clients, browser"]:::ext
   pc["<b>Owner's computer</b>"]:::ext
 
@@ -318,6 +325,8 @@ flowchart TB
     vol[("<b>auth volume</b><br/>auth.db")]:::store
     tt["<b>Training<br/>backend</b>"]:::ext
     pb["<b>brain-gateway</b>"]:::ext
+    fin["<b>financas-<br/>backend</b>"]:::core
+    bridge["<b>Finance bridge</b><br/>review API"]:::ext
   end
 
   net == "HTTPS" ==> proxy
@@ -326,7 +335,9 @@ flowchart TB
   gw --> vol
   gw == "internal<br/>network,<br/>assertion" ==> tt
   gw == "internal<br/>network,<br/>assertion" ==> pb
+  gw == "internal<br/>network,<br/>assertion" ==> fin
   proxy -. "expiring<br/>file links,<br/>never MCP" .-> pb
+  fin -- "second internal<br/>network, API token" --> bridge
 
   classDef ext fill:#e2e8f0,stroke:#475569,stroke-width:1.5px,color:#0f172a
   classDef core fill:#f0f9ff,stroke:#0369a1,stroke-width:1.5px,color:#0c4a6e
@@ -341,6 +352,7 @@ flowchart TB
 - **Internal backends.** They have no published port, and the proxy never routes to their `/mcp`. The training backend is reached only through the gateway.
 - **File links.** The proxy sends the expiring file links of personal-brain to `brain-gateway`, on the upload and download paths only ([its ADR 022](https://github.com/adayanecoutinho/personal-brain/blob/main/docs/adr/022-attachments-through-the-gateway.md)). An upload link works once, and a download link can be opened more than once. Both expire after 10 minutes.
 - **Secrets.** The GitHub client secret, the allowed user id, the token pepper and one assertion key per backend live in the server environment, never in Git.
+- **Finance.** `financas-backend` runs from the gateway image with its own entrypoint. It joins the internal network and a second one shared only with the finance bridge, and reads the review API token from a file. The gateway never holds that token.
 - **Checked layout.** `scripts/check_deploy.py` checks the compose layout in this repository: only the gateway is routed, and the private listener is not public.
 
 ## Not passed through
@@ -364,3 +376,4 @@ The gateway does not offer resource subscriptions, sampling, elicitation or `lis
 | `src/mcp_gateway/auth/app.py` | wiring into the SDK server, and the per-request client view from the token |
 | `scripts/check_deploy.py` | deploy check: only the gateway is routed, the private listener stays private |
 | `examples/fictional_backend/` | a fictional backend that verifies the assertion with the standard library |
+| `src/financas_backend/` | the financas backend: an MCP adapter in front of the finance bridge's internal review API, with its own assertion check |
