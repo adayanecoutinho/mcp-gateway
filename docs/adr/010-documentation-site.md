@@ -1,6 +1,6 @@
 # 010. A documentation site with Starlight on GitHub Pages
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-23
 - **See also:** the knowledge-base backend's [ADR 025](https://github.com/adayanecoutinho/personal-brain/blob/main/docs/adr/025-documentation-site.md), which compares the options and is not repeated here
 
