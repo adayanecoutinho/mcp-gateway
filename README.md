@@ -9,6 +9,8 @@ One login in front of several private MCP servers, with separate access rules fo
   <img src="docs/assets/gateway-overview.svg" width="720" alt="I ask in the Claude app, on my phone or computer, with one connection and one login. The mcp-gateway checks who is asking, what this app may use and which service has it, then calls training, knowledge base or finance review. It logs who, what and when, never the content, and answers 401 to a call with no token.">
 </picture>
 
+The site is [adayanecoutinho.github.io/mcp-gateway](https://adayanecoutinho.github.io/mcp-gateway/). It is built from these files:
+
 | Page | Open when |
 |---|---|
 | [Overview](docs/overview.md) | you want the problem, the solution and the status |
