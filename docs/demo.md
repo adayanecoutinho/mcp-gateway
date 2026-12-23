@@ -4,7 +4,7 @@ Every command below runs on your machine, against a [fictional training backend]
 
 <!-- MEDIA: a recording of this page goes here (docs/assets/demo.mp4, with a poster). -->
 
-The demonstration runs in local mode, **without the OAuth login**: every request acts as one client from the configuration. The login is described in [Architecture](../ARCHITECTURE.md).
+The demonstration runs in local mode, **without the OAuth login**: every request acts as one client from the configuration. The login is described in [Architecture](../ARCHITECTURE.md#login).
 
 ## Set up
 
