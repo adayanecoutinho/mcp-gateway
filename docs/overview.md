@@ -11,7 +11,7 @@ Each MCP server needs its own connector, its own login and its own access rules.
   <img src="assets/gateway-overview.svg" width="720" alt="I ask in the Claude app, on my phone or computer, with one connection and one login. The mcp-gateway checks who is asking, what this app may use and which service has it, then calls training, knowledge base or finance review. It logs who, what and when, never the content, and answers 401 to a call with no token.">
 </picture>
 
-**403** tests passed in CI · **3** backends in production · **0** test markers found in the logs of fictional calls
+**403** tests passed in CI · **3** backends in production · **0** test markers found in test logs
 
 The [tests](quality.md#tests) use fictional backends and a fake GitHub. They show that the rules hold, not how fast or how available the service is: see [what is not measured](quality.md#not-measured).
 
