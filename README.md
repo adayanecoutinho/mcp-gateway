@@ -11,7 +11,7 @@ One login in front of several private MCP servers, with separate access rules fo
 
 | Page | Open when |
 |---|---|
-| [Overview](docs/overview.md) | you want the problem, the solution and the results |
+| [Overview](docs/overview.md) | you want the problem, the solution and the status |
 | [Demo](docs/demo.md) | you want to see it work on your machine, with fictional data |
 | [Architecture](ARCHITECTURE.md) | you want the diagrams, one call step by step, the guarantees and the threats |
 | [Key decisions](docs/decisions.md) | you want to know why it is built this way, and what it cost |
