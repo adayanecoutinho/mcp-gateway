@@ -13,10 +13,11 @@ What is tested, what protects the data, and what is not measured. "In CI" means 
 
 The tests run on Python 3.12 with the locked dependencies. On Windows, one of them is skipped because it checks POSIX file permissions.
 
+The main groups:
+
 | Area | Tests | What they check |
 |---|---|---|
 | [Loopback redirects](../tests/test_loopback.py) | 112 | accepted and refused redirect addresses, and the login on each loopback host |
-| [Finance review backend](../tests/test_financas.py) | 83 | the review API contract, fixed error messages, read and write scopes |
 | [Units](../tests/test_units.py) | 71 | public names, scope rules, the signed assertion, start-up refusals |
 | [OAuth](../tests/test_oauth.py) | 62 | login, consent, token rotation, revocation, rate limit |
 | [Deploy layout](../tests/test_deploy.py) | 45 | only the gateway is routed, and no secret is in the example files |
@@ -38,6 +39,16 @@ The tests run on Python 3.12 with the locked dependencies. On Windows, one of th
 | Fault handling | A backend times out or cannot be reached | The assistant gets a tool error with a request id and no internal detail | in CI |
 | Safe start | The configuration has a name collision, a missing key or no mode | The gateway stops before it opens a port | exit code 2, in CI |
 
+## Operations
+
+| Fact | Value | Source |
+|---|---|---|
+| Backends in production | 2 | checked on the server, December 2026 |
+| Copy of the login database | daily, with an off-site copy | checked on the server, December 2026 |
+| Restore of that copy | rehearsed | December 2026 |
+
+These facts come from a check of the running service. They cannot be verified from this repository.
+
 ## Security and privacy
 
 - **Login.** OAuth 2.1 with PKCE. One numeric GitHub account id may log in, and clients are created on the server. There is no open registration.
@@ -51,23 +62,22 @@ The components and guarantees are in [Architecture](../ARCHITECTURE.md#guarantee
 
 ## Known limits
 
-- **One entry point.** If the gateway is down, everything behind it is unreachable through this path.
 - **Only tools and prompts have a list per client.** A client that holds a backend's default scope can read all of that backend's resources and instructions. Instructions and tool descriptions may name tools the client cannot call.
-- **All backends must be up at start.** The gateway reads their tools once and refuses to start if one does not answer. A new tool needs a restart.
-- **`/health` checks only the gateway.** It answers `ok` even when a backend is down.
+- **All backends must be up at start.** The gateway reads their tools once and refuses to start if one does not answer, which leaves the others without access too. A new tool needs a restart.
+- **`/health` covers only the gateway.** It answers `ok` even when a backend is down.
 - **The rate limit covers the login endpoints, not tool calls.** It lives in memory and resets on restart.
 - **A tool's own error is audited as `ok`.** The gateway records `backend_error` or `timeout` only when the backend fails to answer properly. When a tool answers "not found", the client sees the error, but the log does not.
-- **Confirming a finance entry relies on the model.** It is told to act only after the owner's explicit yes. The scope limits which client can call the tool, but nothing in the server proves that the owner said yes ([ADR 009](adr/009-financas-review-backend.md)).
+- **The "yes" before a write is a rule for the model.** The tool descriptions ask for the owner's explicit approval. The scopes limit which client can call a write tool, but the gateway does not check that the owner said yes.
 - **The OAuth code is a copy.** A security fix must be applied here and in the knowledge base ([ADR 006](adr/006-own-authorization-server-and-shared-github-login.md)).
-- **The gateway is not the only way into the knowledge base.** That project [keeps its own public service](https://github.com/adayanecoutinho/personal-brain/blob/main/ARCHITECTURE.md), with its own login.
-- **One user, by design.**
+- **The gateway is not the only way to the personal records.** personal-brain also runs [a separate public service](https://github.com/adayanecoutinho/personal-brain/blob/main/ARCHITECTURE.md), with its own login, over the same records.
+- **One user and one server, by design.**
 
 ## Not measured
 
 - Latency added by the gateway, and behaviour under load.
-- Uptime.
+- Availability as a percentage.
 - Memory use and infrastructure cost.
 - Test coverage percentage.
 - Python style or types: CI has no Python linter or type checker.
-- Resistance to prompt injection against real clients.
+- Resistance to attack: no independent penetration test, and no prompt injection test against real clients.
 - The proxy's access log: the marker-word test covers the gateway and the backend, not the proxy in front of them.
