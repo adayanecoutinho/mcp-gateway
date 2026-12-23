@@ -47,8 +47,8 @@ Build the image from this repository: `docker build -t mcp-gateway:<version> .`.
 
 - A named volume mounted at `/data/auth` on `mcp-gateway` only. The image creates that directory owned by uid 10001 with mode 700, so a **new** named volume inherits both. An existing directory or bind mount must be set by hand: `chown 10001 <dir> && chmod 700 <dir>`.
 - `auth.db` holds client secret digests and token digests, never a token or secret in plaintext. Keyed by `GATEWAY_TOKEN_PEPPER`.
-- Back it up with the other volumes and test a restore once. Losing it only signs every client out; no data is lost.
-- Kill switch: `mcp-gateway auth revoke-all --auth-db /data/auth/auth.db`, deleting `auth.db`, or rotating `GATEWAY_TOKEN_PEPPER` signs every client out at once. `revoke-all` prints how many live tokens it revoked; on a path with no database it fails and changes nothing, so a typo cannot pass for success.
+- Back it up with the other volumes and test a restore once. It also holds the registered clients. Losing it signs every client out and removes those clients: each one must be created again, and its new id and secret entered in the connector. No backend data is lost.
+- Kill switch: `mcp-gateway auth revoke-all --auth-db /data/auth/auth.db` signs every client out at once and keeps the clients. Deleting `auth.db` or rotating `GATEWAY_TOKEN_PEPPER` does the same, but the clients must then be created again. `revoke-all` prints how many live tokens it revoked; on a path with no database it fails and changes nothing, so a typo cannot pass for success.
 - A database created by an earlier version is migrated in place on start (additive columns only).
 - `auth.db` is created with mode 600. Expired logins, codes and tokens are deleted on each new authorization.
 
@@ -65,6 +65,7 @@ Names only. Values go into the platform's secret store, or an env file owned by 
 | `GATEWAY_PRIVATE_TOKEN` | `mcp-gateway-private` only | the static bearer of the private listener: at least 32 random characters; the tunnel client sends `Authorization: Bearer <it>` |
 | `PROXY_SUBNET` | `mcp-gateway` (compose interpolation into `--forwarded-allow-ips`) | the `proxy` network's subnet, from `docker network inspect proxy` (section 6); not a secret |
 | `GATEWAY_KEY_TRAINING` | both gateway services | assertion key for the training backend: base64url of at least 32 random bytes |
+| `GATEWAY_KEY_BRAIN` | both gateway services, when the brain backend is configured (section 11) | assertion key for the brain backend: base64url of at least 32 random bytes, a different key |
 | `TREINO_GATEWAY_HMAC_KEY` | `treino-mcp-http` | the same value as `GATEWAY_KEY_TRAINING` |
 | `TREINO_MCP_HTTP_HOST`, `TREINO_MCP_HTTP_PORT`, `TREINO_MCP_ALLOWED_HOSTS` | `treino-mcp-http` | `0.0.0.0`, `8000`, `treino-mcp-http:8000` |
 | `GATEWAY_KEY_FINANCAS` | both gateway services | assertion key for the financas backend: base64url of at least 32 random bytes, a different key |
@@ -136,9 +137,9 @@ The gateway already accepts more than one `[backends.<name>]` table. The knowled
 
 1. **Network.** The brain container joins `mcp-internal` only, same as `treino-mcp-http`. No published port, no proxy labels, no proxy network. The gateway calls `POST /mcp` on that network (stateless, JSON responses). The URL in the example, `http://brain.internal.example.invalid:8000/mcp`, is fictional; on the server it is the internal service name and port.
 2. **Assertion key.** Set `GATEWAY_KEY_BRAIN` on both gateway services (`mcp-gateway` and `mcp-gateway-private`). The value is base64url of at least 32 random bytes, generated the same way as `GATEWAY_KEY_TRAINING`, and it is a different key. The brain process gets the same bytes in the environment variable it uses for the gateway HMAC. The name on the gateway side is `key_env` in the backend table. The value is never written in the compose file. A training key cannot sign a brain assertion: the audience is the table name `brain`.
-3. **Scopes in the file.** `[backends.brain]` lists `brain:training:read`, `brain:health:read`, `brain:training:write` and `brain:health:write`. Phase 1 exposes the original tool names `search`, `read_entry` and `open_items`. With prefix `brain`, the public names are `brain_search`, `brain_read_entry` and `brain_open_items` (the prefix is not added a second time when a name already starts with `brain_`). `[backends.brain.tool_scopes]`, when used, is keyed by those original names. The client allowlist uses the public names.
+3. **Scopes in the file.** `[backends.brain]` lists `brain:training:read`, `brain:health:read`, `brain:training:write` and `brain:health:write`. The example exposes the read tools, with the original names `search`, `read_entry` and `open_items`. With prefix `brain`, the public names are `brain_search`, `brain_read_entry` and `brain_open_items` (the prefix is not added a second time when a name already starts with `brain_`). `[backends.brain.tool_scopes]`, when used, is keyed by those original names. The client allowlist uses the public names.
 4. **`scopes_supported` grows.** The authorization server advertises every scope declared by every backend. After the brain table is loaded, Claude requests the new scopes along with the training ones, because it asks for the whole list.
-5. **The pre-registered client.** Put the brain read scopes on `[clients.claude]` and the phase 1 public names on its allowlist, then restart so the process reads the file. Then raise the stored maximum, or narrowing leaves the brain out:
+5. **The pre-registered client.** Put the brain read scopes on `[clients.claude]` and the public names of the read tools on its allowlist, then restart so the process reads the file. Then raise the stored maximum, or narrowing leaves the brain out:
 
 ```sh
 mcp-gateway auth set-scopes --config /etc/mcp-gateway/gateway.toml \
@@ -146,7 +147,7 @@ mcp-gateway auth set-scopes --config /etc/mcp-gateway/gateway.toml \
   --max-scopes training:read,brain:training:read,brain:health:read
 ```
 
-`set-scopes` refuses a scope the profile does not list, so the profile is edited first. Until this command runs, a request for every announced scope is narrowed to the old maximum (`training:read` on a client created before the brain existed) and the token carries nothing the brain will accept. The new maximum also applies to tokens already issued. Do not add the write scopes until the write tools are on the allowlist. A write scope still needs the matching read scope.
+`set-scopes` refuses a scope the profile does not list, so the profile is edited first. Until this command runs, a request for every announced scope is narrowed to the old maximum (`training:read` on a client created before the brain existed) and the token carries nothing the brain will accept. The new maximum also applies to tokens already issued. The backend also has write tools ([its ADR 021](https://github.com/adayanecoutinho/personal-brain/blob/main/docs/adr/021-gateway-backend-mode.md)). To expose them, add their names to `tools`, their lists to `[backends.brain.tool_scopes]`, and the write scopes and public names to the client, together. A write scope still needs the matching read scope.
 
 ## 12. Loopback redirect URIs for local agents (owner)
 

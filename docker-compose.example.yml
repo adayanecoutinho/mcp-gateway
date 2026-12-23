@@ -40,6 +40,7 @@ services:
       ALLOWED_GITHUB_USER_ID: ${ALLOWED_GITHUB_USER_ID:?}
       GATEWAY_TOKEN_PEPPER: ${GATEWAY_TOKEN_PEPPER:?}
       GATEWAY_KEY_TRAINING: ${GATEWAY_KEY_TRAINING:?}
+      GATEWAY_KEY_BRAIN: ${GATEWAY_KEY_BRAIN:?}
       GATEWAY_KEY_FINANCAS: ${GATEWAY_KEY_FINANCAS:?}
     volumes:
       # New named volume: inherits owner 10001 and mode 700 from the image.
@@ -78,6 +79,7 @@ services:
       - claude
     environment:
       GATEWAY_KEY_TRAINING: ${GATEWAY_KEY_TRAINING:?}
+      GATEWAY_KEY_BRAIN: ${GATEWAY_KEY_BRAIN:?}
       GATEWAY_KEY_FINANCAS: ${GATEWAY_KEY_FINANCAS:?}
       # At least 32 characters; the tunnel client sends Authorization: Bearer <it>.
       GATEWAY_PRIVATE_TOKEN: ${GATEWAY_PRIVATE_TOKEN:?}
