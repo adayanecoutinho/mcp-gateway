@@ -1,20 +1,351 @@
 # Architecture
 
-> **In production.** Decisions are in [docs/adr](docs/adr/README.md).
->
-> - **Implemented:** authorization server, MCP edge, policy, router, backend clients with the signed assertion, audit, `/health`, a local development mode and a private listener guarded by a static bearer.
-> - **Deployed:** the gateway ([docs/deploy.md](docs/deploy.md)) in front of the training backend, the knowledge-base backend ([ADR 007](docs/adr/007-per-tool-scope-lists.md)) and the financas backend in this repository ([ADR 009](docs/adr/009-financas-review-backend.md)).
+How a call travels from an AI client to a backend, where access is checked, and what each part keeps. The reasons are in [Key decisions](docs/decisions.md), and every decision in full is in [docs/adr](docs/adr/README.md).
+
+> **In production,** in front of the training backend and the knowledge base. The runbook is [docs/deploy.md](docs/deploy.md).
+
+## Context
+
+The owner talks to one assistant, and the assistant talks to one MCP server. The gateway decides what each client may use and calls the service that has the tool.
+
+<div class="diagram not-content" data-pagefind-ignore tabindex="0" role="region" aria-label="Context diagram">
+
+```mermaid
+---
+config:
+  theme: base
+  fontFamily: "Segoe UI, Arial, sans-serif"
+  themeVariables:
+    fontFamily: "Segoe UI, Arial, sans-serif"
+    fontSize: "15px"
+    primaryColor: "#f1f5f9"
+    primaryBorderColor: "#334155"
+    primaryTextColor: "#0f172a"
+    lineColor: "#64748b"
+    clusterBkg: "#f8fafc"
+    clusterBorder: "#94a3b8"
+    edgeLabelBackground: "#ffffff"
+  flowchart:
+    minNodeWidth: 80
+    curve: basis
+    nodeSpacing: 8
+    rankSpacing: 40
+    padding: 10
+---
+flowchart TB
+  accTitle: Context
+  accDescr: The owner uses the Claude app, which reaches mcp-gateway with its own OAuth token. The gateway asks GitHub only to confirm the owner's identity. It calls training-tracker and personal-brain with a signed assertion.
+  owner(["<b>Owner</b><br/>the only user"]):::ext
+  claude["<b>Claude app</b><br/>web, desktop, phone"]:::ext
+  gw["<b>mcp-gateway</b><br/>one endpoint: login, scopes,<br/>allowlist, routing, audit"]:::core
+  github["<b>GitHub</b><br/>login only"]:::ext
+  tt["<b>training-tracker</b><br/>training data<br/>and notes"]:::ext
+  pb["<b>personal-brain</b><br/>personal records<br/>with sources"]:::ext
+
+  owner == "asks, approves" ==> claude
+  claude == "MCP,<br/>HTTPS + OAuth" ==> gw
+  gw -. "checks identity" .-> github
+  gw == "MCP + signed<br/>assertion" ==> tt
+  gw == "MCP + signed<br/>assertion" ==> pb
+
+  classDef ext fill:#e2e8f0,stroke:#475569,stroke-width:1.5px,color:#0f172a
+  classDef core fill:#f0f9ff,stroke:#0369a1,stroke-width:1.5px,color:#0c4a6e
+  classDef sec fill:#fff1f2,stroke:#be123c,stroke-width:1.5px,color:#4c0519
+  classDef store fill:#eef2ff,stroke:#4338ca,stroke-width:1.5px,color:#1e1b4b
+```
+
+</div>
+
+GitHub only confirms who is logging in. It never receives a call or a result.
+
+## Containers
+
+<div class="diagram not-content" data-pagefind-ignore tabindex="0" role="region" aria-label="Containers diagram">
+
+```mermaid
+---
+config:
+  theme: base
+  fontFamily: "Segoe UI, Arial, sans-serif"
+  themeVariables:
+    fontFamily: "Segoe UI, Arial, sans-serif"
+    fontSize: "15px"
+    primaryColor: "#f1f5f9"
+    primaryBorderColor: "#334155"
+    primaryTextColor: "#0f172a"
+    lineColor: "#64748b"
+    clusterBkg: "#f8fafc"
+    clusterBorder: "#94a3b8"
+    edgeLabelBackground: "#ffffff"
+  flowchart:
+    minNodeWidth: 80
+    curve: basis
+    nodeSpacing: 8
+    rankSpacing: 40
+    padding: 10
+---
+flowchart TB
+  accTitle: Containers
+  accDescr: Two containers run from one image. mcp-gateway is the public one, with OAuth, and keeps clients and token digests in auth.db. mcp-gateway-private is started only for tests through an SSH tunnel and uses a static bearer. Both gateways call every backend with a signed assertion.
+  client["<b>MCP clients</b><br/>Claude app"]:::ext
+  pc["<b>Owner's computer</b><br/>tests only"]:::ext
+  github["<b>GitHub</b><br/>login only"]:::ext
+
+  subgraph sys["mcp-gateway repository: one image, two containers"]
+    gw["<b>mcp-gateway</b><br/>Python, MCP SDK.<br/>OAuth 2.1 server,<br/>policy, router, audit"]:::sec
+    priv["<b>mcp-gateway-private</b><br/>tests only,<br/>static bearer,<br/>same backends"]:::core
+    auth[("<b>auth.db</b><br/>SQLite: clients,<br/>token digests")]:::store
+  end
+
+  tt["<b>Training backend</b><br/>training-tracker"]:::ext
+  pb["<b>brain-gateway</b><br/>personal-brain"]:::ext
+
+  client == "MCP over<br/>HTTPS + OAuth" ==> gw
+  pc -- "MCP over<br/>SSH tunnel" --> priv
+  gw -. "identity" .-> github
+  gw --> auth
+  gw == "HTTP +<br/>assertion" ==> tt
+  gw == "HTTP +<br/>assertion" ==> pb
+
+  classDef ext fill:#e2e8f0,stroke:#475569,stroke-width:1.5px,color:#0f172a
+  classDef core fill:#f0f9ff,stroke:#0369a1,stroke-width:1.5px,color:#0c4a6e
+  classDef sec fill:#fff1f2,stroke:#be123c,stroke-width:1.5px,color:#4c0519
+  classDef store fill:#eef2ff,stroke:#4338ca,stroke-width:1.5px,color:#1e1b4b
+  style sys fill:#fffbeb,stroke:#b45309,stroke-width:1.5px,stroke-dasharray:6 4,color:#78350f
+```
+
+</div>
+
+- **mcp-gateway** is the public one. It has the login, the access rules, the routing and the audit log.
+- **mcp-gateway-private** is the same program without OAuth, for tests through an SSH tunnel. It needs a static bearer on every path but `/health`, and it runs only during a test.
+- **auth.db** holds clients, pending logins, codes and token digests. Losing it signs every client out and removes the registered clients, which must be created again.
 
 ## Components
 
 | Component | Role | ADR |
 |---|---|---|
-| Authorization server | OAuth 2.1 with PKCE, GitHub login restricted to one numeric user id, consent per scope, pre-registered client, token rotation and revocation | [006](docs/adr/006-own-authorization-server-and-shared-github-login.md) |
-| MCP edge | MCP server for the client over Streamable HTTP, through the official SDK; accepts protocol revisions 2025-11-25 and 2026-07-28 | [001](docs/adr/001-python-and-official-mcp-sdk.md) |
-| Policy | Resolves the client's maximum scopes, the token scopes, the per-tool any-of lists and the tool allowlist into what this request may see and call | [002](docs/adr/002-scopes-per-backend-and-client.md), [007](docs/adr/007-per-tool-scope-lists.md) |
+| Authorization server | OAuth 2.1 with PKCE, GitHub login restricted to one numeric user id, consent per scope, pre-registered clients, token rotation and revocation | [006](docs/adr/006-own-authorization-server-and-shared-github-login.md), [008](docs/adr/008-per-client-loopback-redirect-uris.md) |
+| MCP edge | MCP server for the client over Streamable HTTP, through the official SDK; tested with protocol revision 2026-07-28 and with the older handshake | [001](docs/adr/001-python-and-official-mcp-sdk.md) |
+| Policy | Combines the client's maximum scopes, the token scopes, the scopes each tool accepts and the tool allowlist into what this request may list and call | [002](docs/adr/002-scopes-per-backend-and-client.md), [007](docs/adr/007-per-tool-scope-lists.md) |
 | Router | Maps public tool and prompt names, and resource URIs, to a backend; composes server instructions | [004](docs/adr/004-backend-namespacing.md) |
 | Backend clients | One stateless MCP client per backend, with a signed identity assertion on every request | [005](docs/adr/005-identity-assertion-to-backends.md) |
-| Audit | One JSON line per request, without arguments, results or URIs | [003](docs/adr/003-audit-log-without-content.md) |
+| Audit | One JSON line per list, call, read or prompt, without arguments, results or URIs | [003](docs/adr/003-audit-log-without-content.md) |
+
+## One tool call
+
+<div class="diagram not-content" data-pagefind-ignore tabindex="0" role="region" aria-label="Tool call sequence diagram">
+
+```mermaid
+---
+config:
+  sequence:
+    diagramMarginX: 10
+    width: 120
+    actorMargin: 20
+---
+sequenceDiagram
+  accTitle: One tool call
+  accDescr: The gateway looks up the token digest and answers 401 when the token is not valid. It then intersects three scope sets and checks the allowlist. A tool that is not allowed gets the same answer as one that does not exist. An allowed call goes to one backend with a fresh signed assertion, and the backend checks it again before running the tool. Every call that passes the token check writes one audit line without content.
+  autonumber
+  participant C as MCP client
+  participant G as mcp-gateway
+  participant B as Backend<br/>(training)
+
+  C->>G: training_session_summary<br/>+ bearer token
+  Note over G: looks up the token digest<br/>in auth.db
+  alt no valid token for this gateway
+    G-->>C: 401 + where to log in
+  else token valid
+    Note over G: allowed scopes = token<br/>∩ client maximum (auth.db)<br/>∩ profile (gateway.toml).<br/>Is the name on the allowlist,<br/>and is one of its scopes held?
+    alt not allowed, or no such tool
+      Note over G: audit line: denied
+      G-->>C: "Unknown tool",<br/>the same in both cases
+    else allowed
+      G->>B: session_summary +<br/>signed assertion<br/>(60 s, this backend,<br/>this tool, only its scopes)
+      Note over B: checks again:<br/>signature, audience,<br/>age, call, replay,<br/>scope
+      B-->>G: result
+      Note over G: audit line: who, tool, outcome,<br/>duration. No arguments, no result
+      G-->>C: result, unchanged
+    end
+  end
+  Note over C,B: If the backend fails or times out, the client gets a tool error<br/>with a request id and no detail
+```
+
+</div>
+
+1. The client calls `tools/call` with a public name, for example `training_session_summary`, and its bearer token.
+2. The gateway looks up the token's digest and checks its expiry and that it was issued for this gateway. The scopes that count are those of the token, narrowed by the client's maximum in `auth.db` and by its profile in the configuration.
+3. Policy checks that the name is on the profile's allowlist and that the client holds at least one scope the tool accepts. If not, the answer is "Unknown tool", the same as for a tool that does not exist.
+4. The router finds the backend and the tool's original name.
+5. The gateway calls the backend on the internal network, with a fresh assertion for that backend, method and tool. A backend that speaks an older protocol revision also gets a handshake first.
+6. The backend checks the assertion and the scope again, runs the tool and answers.
+7. The gateway returns the result unchanged and writes one audit line: client, backend, method, public tool name, outcome, duration, request id. If the tool itself answers with an error, the client sees it, but the outcome in the log is still `ok`.
+
+Lists (`tools/list`, `resources/list`, `prompts/list`) follow the same checks and return only the allowed entries, under their public names. Resources are allowed per backend, not one by one.
+
+### The signed assertion
+
+The gateway does not forward the client's token. It sends the backend a short statement in the `X-Gateway-Assertion` header, signed with a key only the two of them share. Decoded, with fictional values:
+
+```json
+{
+  "v": 1,
+  "iss": "mcp-gateway",
+  "aud": "training",
+  "sub": "assistant",
+  "scopes": ["training:read"],
+  "iat": 1767225600,
+  "exp": 1767225660,
+  "jti": "fictional-one-time-id",
+  "method": "tools/call",
+  "name": "session_summary"
+}
+```
+
+`aud` names the one backend that may accept it, and `sub` is the client. `exp` is at most 60 seconds after `iat`. `method` and `name` tie it to one call. The arguments are not part of it.
+
+## Login
+
+<div class="diagram not-content" data-pagefind-ignore tabindex="0" role="region" aria-label="Login sequence diagram">
+
+```mermaid
+---
+config:
+  sequence:
+    diagramMarginX: 10
+    width: 110
+    actorMargin: 15
+---
+sequenceDiagram
+  accTitle: OAuth login
+  accDescr: A call without a token is answered with 401 and the address of the metadata. The client opens the authorization page in the owner's browser with a PKCE challenge. The gateway sends the browser to GitHub, reads one numeric user id, deletes the GitHub token and refuses any other account. The owner ticks scopes on a consent page where nothing is ticked. The client exchanges a single-use code for an access token of one hour and a refresh token of thirty days.
+  autonumber
+  participant C as MCP client
+  participant W as Owner's browser
+  participant G as mcp-gateway
+  participant H as GitHub
+
+  C->>G: call without a token
+  G-->>C: 401 + metadata address
+  C->>G: reads the metadata
+  C->>W: opens the login
+  W->>G: /authorize: client id,<br/>PKCE challenge,<br/>resource, scopes
+  Note over G: known client,<br/>registered redirect,<br/>scopes narrowed to<br/>the client maximum
+  G-->>W: redirect to GitHub,<br/>single-use state
+  W->>H: signs in
+  H-->>W: redirect to the callback, with a code
+  W->>G: code + state
+  G->>H: exchanges the code,<br/>reads the user id
+  G->>H: deletes the<br/>GitHub token
+  alt any other account
+    G-->>W: 403, access denied
+  else the owner
+    G-->>W: consent page,<br/>nothing ticked
+    W->>G: ticked scopes
+    Note over G: a write scope needs<br/>its read scope
+    G-->>W: redirect with a code<br/>(one use, 10 min)
+    W-->>C: code
+    C->>G: /token: code, PKCE verifier,<br/>client secret
+    G-->>C: access token (1 h),<br/>refresh token (30 days)
+    Note over G: codes, tokens and<br/>the client secret<br/>are stored as digests
+  end
+```
+
+</div>
+
+The gateway never sees a GitHub password. It keeps codes, tokens and client secrets only as digests.
+
+## Guarantees
+
+- **No token pass-through.** The client token stops at the gateway. Backends receive only a short assertion signed with a key for that backend.
+- **Scopes stay with their backend.** An assertion carries only scopes the target backend declares. A training scope is not sent to the knowledge base, and the other way around.
+- **Checked twice.** A backend refuses a request without a valid assertion and the right scope, even on the internal network.
+- **No content in logs.** Arguments, results, resource URIs, tokens and assertions never reach a log line.
+- **Coexistence.** The gateway has its own issuer, resource, token store and clients. A token issued by another service is refused, and the other way around.
+- **No silent collisions.** The gateway refuses to start if two public names or two resource URI schemes collide.
+
+## Threats
+
+| If this happens | What limits it | What remains |
+|---|---|---|
+| Someone else tries to log in | one GitHub account id is accepted, and there is no open client registration | the owner's GitHub account must stay safe |
+| An access token leaks | it works only at this gateway, for one hour, with that client's scopes; the owner can revoke it | up to one hour of use if nobody notices |
+| An old refresh token is reused | after a 60-second grace period, every token from that login is revoked | reuse inside the grace period is accepted |
+| Another container calls a backend directly | the backend answers 401 without a valid assertion | a leaked key allows direct calls to that one backend until it is changed |
+| An assertion is captured | it is valid for at most 60 seconds, for one backend and one call, and backends refuse a repeated one | the arguments are not signed |
+| Text in a result asks the assistant to write | only clients with a write scope can call a write tool | the owner's "yes" is a rule for the model, not a check in the gateway |
+| The logs leak | they hold no arguments, results or tokens | they show which client used which tool, and when |
+| The server is taken over | nothing in this design | the keys and `auth.db` are on that server |
+
+[Quality](docs/quality.md) says which of these have tests, and lists the known limits.
+
+## Deployment
+
+<div class="diagram not-content" data-pagefind-ignore tabindex="0" role="region" aria-label="Deployment diagram">
+
+```mermaid
+---
+config:
+  theme: base
+  fontFamily: "Segoe UI, Arial, sans-serif"
+  themeVariables:
+    fontFamily: "Segoe UI, Arial, sans-serif"
+    fontSize: "15px"
+    primaryColor: "#f1f5f9"
+    primaryBorderColor: "#334155"
+    primaryTextColor: "#0f172a"
+    lineColor: "#64748b"
+    clusterBkg: "#f8fafc"
+    clusterBorder: "#94a3b8"
+    edgeLabelBackground: "#ffffff"
+  flowchart:
+    minNodeWidth: 80
+    curve: basis
+    nodeSpacing: 8
+    rankSpacing: 40
+    padding: 10
+---
+flowchart TB
+  accTitle: Deployment
+  accDescr: One server. A reverse proxy is the public entry. Of the services shown, it sends MCP traffic only to mcp-gateway. The gateway reaches two backends on an internal network. The private listener is bound to the server's loopback address and reached through an SSH tunnel. The proxy also serves the expiring file links of brain-gateway, which do not carry MCP traffic.
+  net["<b>Internet</b><br/>MCP clients, browser"]:::ext
+  pc["<b>Owner's computer</b>"]:::ext
+
+  subgraph host["One server"]
+    proxy["<b>Reverse proxy</b><br/>TLS"]:::sec
+    gw["<b>mcp-gateway</b><br/>no published port"]:::core
+    priv["<b>mcp-gateway-private</b><br/>tests only,<br/>loopback port,<br/>same backends"]:::core
+    vol[("<b>auth volume</b><br/>auth.db")]:::store
+    tt["<b>Training<br/>backend</b>"]:::ext
+    pb["<b>brain-gateway</b>"]:::ext
+  end
+
+  net == "HTTPS" ==> proxy
+  proxy == "MCP + OAuth" ==> gw
+  pc -- "SSH tunnel" --> priv
+  gw --> vol
+  gw == "internal<br/>network,<br/>assertion" ==> tt
+  gw == "internal<br/>network,<br/>assertion" ==> pb
+  proxy -. "expiring<br/>file links,<br/>never MCP" .-> pb
+
+  classDef ext fill:#e2e8f0,stroke:#475569,stroke-width:1.5px,color:#0f172a
+  classDef core fill:#f0f9ff,stroke:#0369a1,stroke-width:1.5px,color:#0c4a6e
+  classDef sec fill:#fff1f2,stroke:#be123c,stroke-width:1.5px,color:#4c0519
+  classDef store fill:#eef2ff,stroke:#4338ca,stroke-width:1.5px,color:#1e1b4b
+  style host fill:#fffbeb,stroke:#b45309,stroke-width:1.5px,stroke-dasharray:6 4,color:#78350f
+```
+
+</div>
+
+- **One public MCP route.** The gateway is the only public MCP route to these backends. personal-brain also runs a separate public service, not shown here, with its own OAuth, over the same records.
+- **Internal backends.** They have no published port, and the proxy never routes to their `/mcp`. The training backend is reached only through the gateway.
+- **File links.** The proxy sends the expiring file links of personal-brain to `brain-gateway`, on the upload and download paths only ([its ADR 022](https://github.com/adayanecoutinho/personal-brain/blob/main/docs/adr/022-attachments-through-the-gateway.md)). An upload link works once, and a download link can be opened more than once. Both expire after 10 minutes.
+- **Secrets.** The GitHub client secret, the allowed user id, the token pepper and one assertion key per backend live in the server environment, never in Git.
+- **Checked layout.** `scripts/check_deploy.py` checks the compose layout in this repository: only the gateway is routed, and the private listener is not public.
+
+## Not passed through
+
+The gateway does not offer resource subscriptions, sampling, elicitation or `list_changed` notifications from backends. It reads the backends' lists once, at start.
 
 ## Code map
 
@@ -24,7 +355,7 @@
 | `src/mcp_gateway/naming.py` | public names and the whole-word rewriting of original names |
 | `src/mcp_gateway/catalog.py` | router: public names and URI schemes to backends, read once at start |
 | `src/mcp_gateway/policy.py` | policy: what one client may list and call; composed instructions |
-| `src/mcp_gateway/backend.py` | backend client: one stateless MCP request per call, each HTTP request signed |
+| `src/mcp_gateway/backend.py` | backend client: stateless MCP requests, each one signed |
 | `src/mcp_gateway/assertion.py` | the `X-Gateway-Assertion` format |
 | `src/mcp_gateway/audit.py` | audit line |
 | `src/mcp_gateway/server.py` | MCP edge on the SDK low-level server, `/mcp` and `/health` |
@@ -33,39 +364,3 @@
 | `src/mcp_gateway/auth/app.py` | wiring into the SDK server, and the per-request client view from the token |
 | `scripts/check_deploy.py` | deploy check: only the gateway is routed, the private listener stays private |
 | `examples/fictional_backend/` | a fictional backend that verifies the assertion with the standard library |
-| `src/financas_backend/` | the financas backend ([ADR 009](docs/adr/009-financas-review-backend.md)): an MCP adapter in front of the finance bridge's internal review API, with its own assertion check |
-
-## Flow of one tool call
-
-1. The client calls `tools/call` with a public name, for example `training_session_summary`, and its bearer token.
-2. The MCP edge validates the token: lookup of the opaque token's digest, expiry and binding to the gateway resource. The token's client points to a configuration profile (`[clients.<name>]`). The effective scopes are the token scopes, narrowed by the client's maximum in `auth.db` and by the profile. (In the development mode, which has no authentication, and in the private listener, which needs a static bearer on every path but `/health`, every request acts as one configured profile.)
-3. Policy checks that the public name is on the profile allowlist and that the effective scopes include at least one scope from that tool's any-of list (the backend default when the tool is not listed). If not, the answer is "unknown tool", the same as for a tool that does not exist.
-4. The router resolves the public name to the backend and its original tool name.
-5. The backend client opens one Streamable HTTP request to the backend on the internal network, with a fresh `X-Gateway-Assertion` for that backend, method and tool.
-6. The backend checks the assertion and the scope again, runs the tool and answers.
-7. The gateway returns the result unchanged and writes one audit line: client, backend, method, public tool name, outcome, duration, request id.
-
-Listing (`tools/list`, `resources/list`, `prompts/list`) follows steps 1 to 3, then returns only the allowed entries, under their public names.
-
-## Guarantees
-
-- **No token pass-through.** The client token stops at the gateway. Backends receive only a short assertion signed with a key for that backend.
-- **Scopes stay with their backend.** That assertion carries only scopes the target backend declares. A training scope is not sent to the brain backend, and a brain scope is not sent to the training backend.
-- **Checked twice.** A backend refuses a request without a valid assertion and the right scope, even on the internal network.
-- **No content in logs.** Arguments, results, resource URIs, tokens and assertions never reach a log line.
-- **Coexistence.** The gateway has its own issuer, resource, token store and client. A token issued by another service is refused, and the other way around.
-- **No silent collisions.** The gateway refuses to start if two public names or two resource URI schemes collide.
-
-## Deployment shape
-
-- A second gateway container, the private listener, runs without OAuth on the internal network for tests through the SSH tunnel. It never has a proxy route; `scripts/check_deploy.py` checks that.
-- The gateway is the only public MCP route to these backends, on its own subdomain (`gateway.example.invalid` in examples; the real host lives in configuration), on port 443.
-- Backends have no published port, and the proxy never routes to their `/mcp`. They share an internal network with the gateway.
-- The proxy also sends the expiring file links of personal-brain to its backend, `brain-gateway`, on the upload and download paths only ([its ADR 022](https://github.com/adayanecoutinho/personal-brain/blob/main/docs/adr/022-attachments-through-the-gateway.md)). personal-brain also runs a separate public service, with its own OAuth, over the same records.
-- Secrets (GitHub client secret, allowed user id, token pepper, one assertion key per backend) live in the server environment, never in Git.
-- The training backend is reached only through the gateway, on the internal network. Its SSH path was removed on 2026-12-17.
-- The financas backend runs from the gateway image with its own entrypoint. It joins `mcp-internal` and a network shared only with the finance bridge, and holds the review API token, read from a file. The gateway never holds that token.
-
-## Not passed through
-
-The gateway does not offer resource subscriptions, sampling, elicitation or `list_changed` notifications from backends in the first version. Backend lists are read at gateway start.
