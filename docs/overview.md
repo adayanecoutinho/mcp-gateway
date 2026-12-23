@@ -81,6 +81,4 @@ In personal use since December 2026. One user. Behind the gateway are the [train
 
 ## My role
 
-<!-- DRAFT: this text comes from the personal-brain site. The owner still has to confirm it for this project. -->
-
 I defined the problem, the safety rules and the acceptance criteria, made and recorded the architecture decisions, and own the system in production. AI coding agents wrote code under my direction and review.
