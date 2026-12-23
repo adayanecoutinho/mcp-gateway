@@ -1,6 +1,6 @@
 # 005. Identity to the backend: a short HMAC assertion per backend, never the client token
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-09
 - **Amended:** 2026-12-09, details fixed together with the training backend; 2026-12-17, direct access removed (see the last sections)
 

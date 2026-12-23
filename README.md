@@ -2,38 +2,30 @@
 
 > **Status: in production.** The gateway runs with its own OAuth 2.1 authorization server (GitHub login restricted to one numeric user id), in front of three backends: training, the knowledge base ([ADR 007](docs/adr/007-per-tool-scope-lists.md)) and the financas backend in this repository ([ADR 009](docs/adr/009-financas-review-backend.md)). [docs/deploy.md](docs/deploy.md) is the runbook for the server.
 
-One remote MCP endpoint in front of several MCP servers, with:
+One login in front of several private MCP servers, with separate access rules for each AI client. Each call goes to the backend that has the tool, a client gets only the tools on its list, every backend checks the caller again, and the audit log never holds the content.
 
-1. **Routing:** each tool call goes to the backend that owns the tool.
-2. **Per-client scopes:** a client only reaches the backends and areas it was granted.
-3. **Tool allowlists:** a client only sees and calls the tools on its list.
-4. **Audit:** who called which tool, when, and the outcome. Never the content.
+<picture>
+  <source media="(max-width: 640px)" srcset="docs/assets/gateway-overview-vertical.svg">
+  <img src="docs/assets/gateway-overview.svg" width="720" alt="I ask in the Claude app, on my phone or computer, with one connection and one login. The mcp-gateway checks who is asking, what this app may use and which service has it, then calls training, knowledge base or finance review. It logs who, what and when, never the content, and answers 401 to a call with no token.">
+</picture>
 
-```text
-Claude app (web, desktop, phone)
-        |
-        |  HTTPS, OAuth 2.1 (token bound to the gateway)
-        v
-+------------------+
-|   mcp-gateway    |  authorization server, scopes, allowlist,
-|                  |  public tool names, audit log
-+------------------+
-   |            |      internal network, Streamable HTTP,
-   |            |      one signed identity assertion per backend
-   v            v
-training     knowledge base
-backend      backend
-```
+| Page | Open when |
+|---|---|
+| [Overview](docs/overview.md) | you want the problem, the solution and the status |
+| [Demo](docs/demo.md) | you want to see it work on your machine, with fictional data |
+| [Architecture](ARCHITECTURE.md) | you want the diagrams, one call step by step, the guarantees and the threats |
+| [Key decisions](docs/decisions.md) | you want to know why it is built this way, and what it cost |
+| [Quality](docs/quality.md) | you want the tests, the known limits and what is not measured |
 
 ## Backends
 
 | Backend | Repository | When |
 |---|---|---|
-| Training data (read-only) | [training-tracker](https://github.com/adayanecoutinho/training-tracker) | in production; first backend |
+| Training data, with approved writes to notes and routines | [training-tracker](https://github.com/adayanecoutinho/training-tracker) | in production; first backend |
 | Personal knowledge base | [personal-brain](https://github.com/adayanecoutinho/personal-brain) | in production, deployed on 2026-12-10 and 2026-12-11 ([ADR 007](docs/adr/007-per-tool-scope-lists.md)) |
 | Finance capture review | this repository, `src/financas_backend` | in production ([ADR 009](docs/adr/009-financas-review-backend.md)) |
 
-Every backend is reached only through the gateway. The training backend's direct SSH path was removed on 2026-12-17: evaluation now goes through the gateway with its own OAuth client, limited to reading training data.
+The gateway is the only public MCP route to these backend services. personal-brain also runs a separate public service, with its own OAuth, over the same records, and its backend serves expiring file links. The training backend's direct SSH path was removed on 2026-12-17.
 
 ## Run it locally
 
@@ -41,23 +33,20 @@ Requirements: Python 3.12+ and [uv](https://docs.astral.sh/uv/).
 
 ```sh
 uv sync
-# One fictional key, shared by the gateway and the fictional backend (base64url of at least 32 random bytes).
-export GATEWAY_KEY_TRAINING="$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"
+# One fictional key, shared by the gateway and the fictional backend.
+export GATEWAY_KEY_TRAINING="$(uv run python -c 'import secrets; print(secrets.token_urlsafe(32))')"
 
-# Terminal 1: the fictional backend from examples/, which checks every assertion.
-EXAMPLE_BACKEND_KEY="$GATEWAY_KEY_TRAINING" uv run python examples/fictional_backend/server.py --port 8101
+# The fictional backend, in the background. Wait until it is up.
+EXAMPLE_BACKEND_KEY="$GATEWAY_KEY_TRAINING" uv run python examples/fictional_backend/server.py --port 8101 &
+sleep 5
 
-# Terminal 2: the gateway, local development mode, no authentication, loopback only.
-# gateway.example.toml also declares [backends.brain] and [backends.financas]
-# at fictional hosts. Copy it, delete those tables, and delete the brain and
-# financas scopes and tools from [clients.claude]. Startup contacts every
-# backend and will not listen while a fictional host is still in the file.
-uv run mcp-gateway --config gateway.toml --insecure-dev-no-auth --dev-client local-dev
+# The gateway: local development mode, no authentication, loopback only.
+uv run mcp-gateway --config examples/gateway.local.toml --insecure-dev-no-auth --dev-client local-dev
 ```
 
-The MCP endpoint is `http://127.0.0.1:8080/mcp` and the health check is `http://127.0.0.1:8080/health`. Each request writes one audit line to stdout. `gateway.toml` in that command is the local copy, not the committed example.
+The MCP endpoint is `http://127.0.0.1:8080/mcp`. The [demo](docs/demo.md) shows what to call and what comes back.
 
-Without a mode, the gateway refuses to start, and `--insecure-dev-no-auth` refuses a non-loopback `--host`. It also refuses to start on a public-name collision, a resource URI scheme used by two backends, a missing or short backend key, or a configured tool the backend does not offer.
+The gateway contacts every configured backend at start, and does not listen until all of them answer. It also refuses to start without a mode, with a non-loopback `--host` in development mode, on a public-name collision, on a resource URI scheme used by two backends, with a missing or short backend key, or with a configured tool the backend does not offer.
 
 ## Modes
 
@@ -109,22 +98,29 @@ It refuses to start without the key, the URL or a readable token file, and the m
 uv run pytest
 ```
 
-The end-to-end tests start the fictional backend and the gateway as real processes on loopback ports and connect with the MCP SDK client, in both protocol modes. They check the tool allowlist, the assertion the backend verifies, the identical answer for hidden and missing tools, and that no argument, result, resource URI, key or assertion reaches any log.
+[Quality](docs/quality.md#tests) says what they check.
 
-The OAuth tests port the gate of the knowledge-base backend (its ADR 015, section 7, and ADR 016) to the gateway, with GitHub faked: 401 with resource metadata, wrong GitHub account, wrong or reused `state`, tokens for another resource or from another authorization server, expired tokens, refresh reuse inside and after the grace window, scope narrowing through real MCP calls, unregistered redirect URI, unknown client, no registration endpoint, revocation, the explicit GitHub `redirect_uri`, and auth logs without tokens, codes or `state`. `tests/test_deploy.py` checks the deploy layout with `scripts/check_deploy.py`.
+## Work on the site
 
-`tests/test_financas.py` runs the financas backend against a fake review API (`tests/fake_review_api.py`), alone and behind the gateway. It checks the reason translation, the request bodies, the fixed error messages, the write tools hidden from a read-only client, the write scope checked again in the backend, and that no token, capture id or merchant reaches a log.
+The pages above are also built as a site with Starlight ([ADR 010](docs/adr/010-documentation-site.md)). Edit the Markdown files, not the copies in `site/`. It needs Node.js 24.
 
-## Documents
+```sh
+cd site
+npm ci
+npm run dev
+```
+
+`npm run build` checks every internal link. After a change to a number in the Overview or in Quality, run `uv run python scripts/check_overview_numbers.py`.
+
+## Reference
 
 | File | Open when |
 |---|---|
-| [ARCHITECTURE.md](ARCHITECTURE.md) | you want the components, the flow of one call and the guarantees |
-| [docs/adr/README.md](docs/adr/README.md) | you want to know why a decision was made |
+| [docs/adr/README.md](docs/adr/README.md) | you want a decision in full |
 | [gateway.example.toml](gateway.example.toml) | you want to configure backends, public names and client allowlists |
 | [examples/fictional_backend](examples/fictional_backend/server.py) | you want to see how a backend verifies the gateway assertion |
-| [docs/deploy.md](docs/deploy.md) | you deploy the gateway, or need the owner's and Infra's tasks |
-| [docker-compose.example.yml](docker-compose.example.yml) | you want the container layout: public gateway, private listener, training backend |
+| [docs/deploy.md](docs/deploy.md) | you deploy the gateway |
+| [docker-compose.example.yml](docker-compose.example.yml) | you want the container layout |
 
 ## Data
 

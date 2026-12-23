@@ -26,6 +26,8 @@ jobs:
       - uses: astral-sh/setup-uv@v6
       - name: Run tests on Python 3.12 with the locked dependencies
         run: uv run --locked --python 3.12 pytest -q
+      - name: The Overview numbers match the Quality page
+        run: uv run --locked --python 3.12 python scripts/check_overview_numbers.py
 
   markdown-lint:
     runs-on: ubuntu-latest

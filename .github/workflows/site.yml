@@ -1,0 +1,58 @@
+name: site
+
+# Documentation site (ADR 010). A pull request only builds it. A push to main builds and
+# publishes it to GitHub Pages, which the owner turns on once in the repository settings.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: site
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: site/package-lock.json
+      - run: npm ci
+      - run: npm test
+      - run: npm run build
+      - name: Only the listed pages are in the build
+        run: |
+          find dist -name '*.html' | sort > /tmp/pages
+          printf '%s\n' dist/404.html dist/architecture/index.html dist/decisions/index.html \
+            dist/demo/index.html dist/index.html dist/quality/index.html | diff - /tmp/pages
+      - name: Keep the build for the publishing job
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: site/dist
+
+  deploy:
+    # The only job that can write, and only to Pages.
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v5

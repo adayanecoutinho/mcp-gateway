@@ -1,0 +1,29 @@
+# Local demonstration: the gateway in front of the fictional backend in this folder
+# (docs/demo.md). Every value is fictional. gateway.example.toml has every option.
+
+[backends.training]
+url = "http://127.0.0.1:8101/mcp"
+prefix = "training"
+# The environment variable that holds the key shared with the fictional backend.
+key_env = "GATEWAY_KEY_TRAINING"
+scopes = ["training:read", "training:write"]
+tool_scope = "training:read"
+# The tools the gateway knows. The backend has one more, which is never offered.
+tools = [
+  "session_summary",
+  "exercise_progression",
+  "training_constraints",
+  "cycle_state",
+  "weekly_cardio",
+]
+
+# The one client. training_weekly_cardio is left out on purpose: the demonstration
+# calls it to show the answer for a tool the client may not use.
+[clients.local-dev]
+scopes = ["training:read"]
+tools = [
+  "training_session_summary",
+  "training_exercise_progression",
+  "training_constraints",
+  "training_cycle_state",
+]

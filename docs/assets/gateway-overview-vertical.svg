@@ -1,0 +1,82 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 358 592" width="358" height="592" role="img" aria-labelledby="title desc">
+  <title id="title">mcp-gateway overview</title>
+  <desc id="desc">I ask in the Claude app, on my phone or computer, with one connection and one login. The mcp-gateway checks who is asking, what this app may use and which service has it, then calls that one service: training, knowledge base or finance review. A log keeps who, what and when, never the content. A call with no token gets a 401.</desc>
+  <style>
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif; font-size: 13px; fill: #334155; text-anchor: middle; }
+    .name { font-size: 14px; font-weight: 600; fill: #0f172a; }
+    .label { font-size: 12.5px; fill: #475569; }
+    .box { fill: #f1f5f9; stroke: #64748b; stroke-width: 1.5; }
+    .core .box { fill: #f0f9ff; stroke: #0369a1; stroke-width: 2; }
+    .core text { fill: #0c4a6e; }
+    .store .box { fill: #eef2ff; stroke: #4338ca; }
+    .store text { fill: #1e1b4b; }
+    .end { text-anchor: end; }
+    .go { fill: none; stroke: #475569; stroke-width: 2.5; }
+    .thin { fill: none; stroke: #64748b; stroke-width: 1.5; }
+    .dashed { stroke-dasharray: 5 4; }
+  </style>
+  <defs>
+    <marker id="head" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="10" markerHeight="10" markerUnits="userSpaceOnUse" orient="auto"><path d="M0 0 10 5 0 10z" fill="#475569"/></marker>
+  </defs>
+  <rect id="background" x="0.5" y="0.5" width="357" height="591" rx="8" fill="#ffffff" stroke="#cbd5e1"/>
+
+  <g id="box-ask">
+    <rect class="box" x="77" y="16" width="204" height="64" rx="8"/>
+    <text class="name" x="179" y="42">I ask</text>
+    <text x="179" y="64">on my phone or computer</text>
+  </g>
+  <g id="box-app">
+    <rect class="box" x="77" y="120" width="204" height="64" rx="8"/>
+    <text class="name" x="179" y="146">Claude app</text>
+    <text x="179" y="168">one connection, one login</text>
+  </g>
+  <g id="box-gateway" class="core">
+    <rect class="box" x="17" y="240" width="324" height="120" rx="8"/>
+    <text class="name" x="179" y="264">mcp-gateway</text>
+    <text x="179" y="291">1. Who is asking?</text>
+    <text x="179" y="316">2. What may this app use?</text>
+    <text x="179" y="341">3. Which service has it?</text>
+  </g>
+  <g id="box-training">
+    <rect class="box" x="17" y="404" width="92" height="56" rx="8"/>
+    <text class="name" x="63" y="437">Training</text>
+  </g>
+  <g id="box-knowledge">
+    <rect class="box" x="133" y="404" width="92" height="56" rx="8"/>
+    <text class="name" x="179" y="428">Knowledge</text>
+    <text class="name" x="179" y="446">base</text>
+  </g>
+  <g id="box-log" class="store">
+    <path class="box" d="M17 504v60c0 7 72.9 12 162 12s162-5 162-12v-60"/>
+    <ellipse class="box" cx="179" cy="504" rx="162" ry="12"/>
+    <text class="name" x="179" y="537">Log</text>
+    <text x="179" y="559">who, what, when. Never the content</text>
+  </g>
+  <g id="arrow-ask-app">
+    <path class="go" d="M179 80V118" marker-end="url(#head)"/>
+  </g>
+  <g id="arrow-app-gateway">
+    <path class="go" d="M179 184V238" marker-end="url(#head)"/>
+  </g>
+  <g id="arrow-training">
+    <path class="thin" d="M63 360V402" marker-end="url(#head)"/>
+  </g>
+  <g id="arrow-knowledge">
+    <path class="thin" d="M179 360V402" marker-end="url(#head)"/>
+  </g>
+  <g id="arrow-log">
+    <path class="thin dashed" d="M237 360V490.8" marker-end="url(#head)"/>
+  </g>
+  <g id="box-finance">
+    <rect class="box" x="249" y="404" width="92" height="56" rx="8"/>
+    <text class="name" x="295" y="428">Finance</text>
+    <text class="name" x="295" y="446">review</text>
+  </g>
+  <g id="arrow-finance">
+    <path class="thin" d="M295 360V402" marker-end="url(#head)"/>
+  </g>
+  <g id="arrow-refused">
+    <path class="thin" d="M311 240V160Q311 152 303 152H284" marker-end="url(#head)"/>
+    <text class="label end" x="302" y="216">no token → 401</text>
+  </g>
+</svg>

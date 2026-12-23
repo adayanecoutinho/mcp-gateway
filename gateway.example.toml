@@ -28,6 +28,21 @@ tools = [
 # Prompts are listed only when the backend exposes them.
 prompts = []
 
+# The real training backend also has write tools, which the fictional one does not
+# offer, so they stay commented out here: startup refuses a configured tool that the
+# backend lacks. They need per-tool lists, or they would inherit the read scope above
+# (ADR 007). Its ADR 0013 (notes) and ADR 0014 (routines in Hevy) define them. To use
+# them, add "training:hevy:read" and "training:hevy:write" to `scopes`, the names to
+# `tools`, this table, and the scopes and public names to the client.
+# [backends.training.tool_scopes]
+# write_agent_note = ["training:write"]
+# append_agent_note = ["training:write"]
+# hevy_list_routines = ["training:hevy:read"]
+# hevy_get_routine = ["training:hevy:read"]
+# hevy_find_exercise_templates = ["training:hevy:read"]
+# hevy_preview_routine = ["training:hevy:read"]
+# hevy_save_routine = ["training:hevy:write"]
+
 # Optional explicit public names, when the default does not fit.
 [backends.training.public_names]
 # weekly_cardio = "training_cardio_weekly"
@@ -50,22 +65,23 @@ scopes = [
   "brain:health:write",
 ]
 # Any-of default for a tool with no [backends.brain.tool_scopes] entry.
-# Phase 1 read tools use this default. Write is not expanded into read: a
+# The read tools below use this default. Write is not expanded into read: a
 # write grant already includes the matching read scope (ADR 002), and a read
 # list does not repeat the write scopes (ADR 007).
 default_tool_scopes = ["brain:training:read", "brain:health:read"]
 timeout_seconds = 60
 # Original backend names. Public names are brain_search, brain_read_entry
 # and brain_open_items: the prefix is added once, and not repeated when a
-# name already starts with it (ADR 004). Phase 1 (read) only.
+# name already starts with it (ADR 004). This example exposes only the read tools.
 tools = ["search", "read_entry", "open_items"]
 prompts = []
 
-# Phase 2 write tools stay out of `tools` until they ship. Keys would be the
-# original names, not the public names brain_add_entry, brain_confirm_entry,
-# brain_track_items and brain_set_item_status. Uncomment the names in `tools`
-# and this table together: without the table, those tools would inherit the
-# read default above.
+# The backend also has write tools, when it runs with --writable (its ADR 021). To
+# expose them, add the original names to `tools` together with this table: without
+# it, those tools would inherit the read default above. Then add the write scopes
+# and the public names (brain_add_entry, brain_confirm_entry, brain_track_items,
+# brain_set_item_status) to the client. Its file tools follow the same pattern
+# (its ADR 022).
 # [backends.brain.tool_scopes]
 # add_entry = ["brain:training:write", "brain:health:write"]
 # confirm_entry = ["brain:training:write", "brain:health:write"]
@@ -108,8 +124,8 @@ prompts = []
 
 # The profile of the Claude connector in OAuth mode. `mcp-gateway auth create-client
 # --client claude` links the pre-registered OAuth client to it: a token never gets
-# more than these scopes, and sees only these public names. The two brain read
-# scopes are the maximum for phase 1; brain write scopes stay off the profile.
+# more than these scopes, and sees only these public names. This example
+# grants the two brain read scopes; a client that writes needs the write scopes too.
 # financas:write is on the profile because the review needs it; a write scope
 # still needs its read scope (ADR 002).
 [clients.claude]

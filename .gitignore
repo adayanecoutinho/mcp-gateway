@@ -4,3 +4,10 @@ data/
 .venv/
 __pycache__/
 .pytest_cache/
+
+# Documentation site (ADR 010): dependencies, build output and generated pages
+node_modules/
+.astro/
+site/dist/
+site/src/content/docs/
+site/public/assets/
