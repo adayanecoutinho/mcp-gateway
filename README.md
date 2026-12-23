@@ -29,11 +29,11 @@ backend      backend
 
 | Backend | Repository | When |
 |---|---|---|
-| Training data (read-only) | [training-tracker](https://github.com/adayanecoutinho/training-tracker) | in production; first backend |
+| Training data, with approved writes to notes and routines | [training-tracker](https://github.com/adayanecoutinho/training-tracker) | in production; first backend |
 | Personal knowledge base | [personal-brain](https://github.com/adayanecoutinho/personal-brain) | in production, deployed on 2026-12-10 and 2026-12-11 ([ADR 007](docs/adr/007-per-tool-scope-lists.md)) |
 | Finance capture review | this repository, `src/financas_backend` | in production ([ADR 009](docs/adr/009-financas-review-backend.md)) |
 
-Every backend is reached only through the gateway. The training backend's direct SSH path was removed on 2026-12-17: evaluation now goes through the gateway with its own OAuth client, limited to reading training data.
+The gateway is the only public MCP route to these backend services. personal-brain also runs a separate public service, with its own OAuth, over the same records, and its backend serves expiring file links. The training backend's direct SSH path was removed on 2026-12-17.
 
 ## Run it locally
 

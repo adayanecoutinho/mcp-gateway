@@ -28,6 +28,21 @@ tools = [
 # Prompts are listed only when the backend exposes them.
 prompts = []
 
+# The real training backend also has write tools, which the fictional one does not
+# offer, so they stay commented out here: startup refuses a configured tool that the
+# backend lacks. They need per-tool lists, or they would inherit the read scope above
+# (ADR 007). Its ADR 0013 (notes) and ADR 0014 (routines in Hevy) define them. To use
+# them, add "training:hevy:read" and "training:hevy:write" to `scopes`, the names to
+# `tools`, this table, and the scopes and public names to the client.
+# [backends.training.tool_scopes]
+# write_agent_note = ["training:write"]
+# append_agent_note = ["training:write"]
+# hevy_list_routines = ["training:hevy:read"]
+# hevy_get_routine = ["training:hevy:read"]
+# hevy_find_exercise_templates = ["training:hevy:read"]
+# hevy_preview_routine = ["training:hevy:read"]
+# hevy_save_routine = ["training:hevy:write"]
+
 # Optional explicit public names, when the default does not fit.
 [backends.training.public_names]
 # weekly_cardio = "training_cardio_weekly"

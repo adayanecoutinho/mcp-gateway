@@ -2,7 +2,7 @@
 
 > **In production.** Decisions are in [docs/adr](docs/adr/README.md).
 >
-> - **Implemented:** authorization server, MCP edge, policy, router, backend clients with the signed assertion, audit, `/health`, a local development mode and a private listener without authentication.
+> - **Implemented:** authorization server, MCP edge, policy, router, backend clients with the signed assertion, audit, `/health`, a local development mode and a private listener guarded by a static bearer.
 > - **Deployed:** the gateway ([docs/deploy.md](docs/deploy.md)) in front of the training backend, the knowledge-base backend ([ADR 007](docs/adr/007-per-tool-scope-lists.md)) and the financas backend in this repository ([ADR 009](docs/adr/009-financas-review-backend.md)).
 
 ## Components
@@ -38,7 +38,7 @@
 ## Flow of one tool call
 
 1. The client calls `tools/call` with a public name, for example `training_session_summary`, and its bearer token.
-2. The MCP edge validates the token: lookup of the opaque token's digest, expiry and binding to the gateway resource. The token's client points to a configuration profile (`[clients.<name>]`). The effective scopes are the token scopes, narrowed by the client's maximum in `auth.db` and by the profile. (Without authentication, in the development mode or the private listener, every request acts as one configured profile.)
+2. The MCP edge validates the token: lookup of the opaque token's digest, expiry and binding to the gateway resource. The token's client points to a configuration profile (`[clients.<name>]`). The effective scopes are the token scopes, narrowed by the client's maximum in `auth.db` and by the profile. (In the development mode, which has no authentication, and in the private listener, which needs a static bearer on every path but `/health`, every request acts as one configured profile.)
 3. Policy checks that the public name is on the profile allowlist and that the effective scopes include at least one scope from that tool's any-of list (the backend default when the tool is not listed). If not, the answer is "unknown tool", the same as for a tool that does not exist.
 4. The router resolves the public name to the backend and its original tool name.
 5. The backend client opens one Streamable HTTP request to the backend on the internal network, with a fresh `X-Gateway-Assertion` for that backend, method and tool.
@@ -59,10 +59,11 @@ Listing (`tools/list`, `resources/list`, `prompts/list`) follows steps 1 to 3, t
 ## Deployment shape
 
 - A second gateway container, the private listener, runs without OAuth on the internal network for tests through the SSH tunnel. It never has a proxy route; `scripts/check_deploy.py` checks that.
-- The gateway is the only container with a public route, on its own subdomain (`gateway.example.invalid` in examples; the real host lives in configuration), on port 443.
-- Backends have no published port and no proxy route. They share an internal network with the gateway only.
+- The gateway is the only public MCP route to these backends, on its own subdomain (`gateway.example.invalid` in examples; the real host lives in configuration), on port 443.
+- Backends have no published port, and the proxy never routes to their `/mcp`. They share an internal network with the gateway.
+- The proxy also sends the expiring file links of personal-brain to its backend, `brain-gateway`, on the upload and download paths only ([its ADR 022](https://github.com/adayanecoutinho/personal-brain/blob/main/docs/adr/022-attachments-through-the-gateway.md)). personal-brain also runs a separate public service, with its own OAuth, over the same records.
 - Secrets (GitHub client secret, allowed user id, token pepper, one assertion key per backend) live in the server environment, never in Git.
-- The training backend has no direct path from outside. Its SSH path was removed on 2026-12-17; evaluation goes through the gateway with its own OAuth client, limited to reading training data.
+- The training backend is reached only through the gateway, on the internal network. Its SSH path was removed on 2026-12-17.
 - The financas backend runs from the gateway image with its own entrypoint. It joins `mcp-internal` and a network shared only with the finance bridge, and holds the review API token, read from a file. The gateway never holds that token.
 
 ## Not passed through
