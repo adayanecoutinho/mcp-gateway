@@ -1,6 +1,6 @@
 # 009. Financas backend: an MCP adapter in front of the bridge's review API
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-14
 
 ## Context

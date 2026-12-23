@@ -1,6 +1,6 @@
 # 004. Backend namespacing: public names, routed resources, merged instructions
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-09
 
 ## Context

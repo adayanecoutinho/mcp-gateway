@@ -1,6 +1,6 @@
 # 003. Audit log: who, which tool, when, outcome; never content
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-09
 
 ## Context

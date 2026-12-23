@@ -1,6 +1,6 @@
 # 001. Python and the official MCP SDK, as a terminating gateway
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-09
 
 ## Context
