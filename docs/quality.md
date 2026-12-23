@@ -33,7 +33,7 @@ The main groups:
 | Attribute | Stimulus | Response | Measure |
 |---|---|---|---|
 | Isolation | A client calls a tool it may not use | The answer is the same as for a tool that does not exist | same code and message for 3 names, in both protocol generations, in CI |
-| Privacy | Marker words are sent through tool and prompt calls | None reaches the output of the gateway or the backend | 0 of 2 words found, in CI |
+| Privacy | Marker words are sent through tool and prompt calls | None reaches the output of the gateway or the backend | 0 markers found, in CI |
 | Defence in depth | A request reaches the backend without the assertion | Refused with 401, before any tool runs | `identity.missing`, in CI |
 | Token theft | A used refresh token comes back after the 60-second grace period | Every token from that login is revoked | in CI |
 | Fault handling | A backend times out or cannot be reached | The assistant gets a tool error with a request id and no internal detail | in CI |
