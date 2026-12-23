@@ -47,8 +47,12 @@ The main groups:
 | Backends in production | 3 | checked on the server, December 2026 |
 | Copy of the login database | daily, with an off-site copy | checked on the server, December 2026 |
 | Restore of that copy | rehearsed | December 2026 |
+| External check of the gateway's public health | every 5 minutes, with an alert by email | tested with an outage and a recovery, confirmed on 23 December 2026 |
+| Alert when the gateway's daily backup stops running | by email | tested, confirmed on 23 December 2026 |
 
-These facts come from a check of the running service. They cannot be verified from this repository.
+The external check does not detect a backend that is down behind the gateway, or a fault in the login.
+
+These facts come from checks and tests of the running service. They cannot be verified from this repository.
 
 ## Security and privacy
 
