@@ -54,7 +54,9 @@ flowchart TB
 
 </div>
 
-**403** tests passed in CI · **2** backends in production · **0** test markers found in logs ([see Quality](quality.md))
+**403** tests passed in CI · **2** backends in production · **0** test markers found in the logs of fictional calls
+
+The [tests](quality.md#tests) use fictional backends and a fake GitHub. They show that the rules hold, not how fast or how available the service is: see [what is not measured](quality.md#not-measured).
 
 ## The solution
 
@@ -66,16 +68,6 @@ A small Python service between the assistant and the servers. The assistant sees
 - **The log says who and which tool,** never what was asked or answered.
 
 When an assistant calls a tool, the answer does reach that assistant's model provider. The gateway controls which tools can be called, not what happens to the answer afterwards.
-
-## Results
-
-| Result | Value | Measured on | Source |
-|---|---|---|---|
-| Automated tests | 403 | CI, commit `be9c128` | [Quality](quality.md#tests) |
-| Backends in production | 2 | the server, December 2026 | [Quality](quality.md#operations) |
-| Test markers found in logs | 0 | fictional data, in CI | [Quality](quality.md#quality-scenarios) |
-
-> **Note.** The tests use fictional backends and a fake GitHub. They show that the rules hold, not how fast or how available the service is. [Quality](quality.md#not-measured) lists what is not measured.
 
 ## Status
 

@@ -157,28 +157,3 @@
   border-radius: 0 0.5rem 0.5rem 0;
   background: var(--gw-note-bg);
 }
-
-/* Overview results: keep "before → after" values on one line. */
-.sl-markdown-content:has(> :is(picture, .overview)) td:nth-child(2) {
-  white-space: nowrap;
-}
-
-/* Overview results on phones: Source gets its own line under each result. */
-@media (max-width: 640px) {
-  .sl-markdown-content:has(> :is(picture, .overview)) tr {
-    display: grid;
-    grid-template-columns: 1.3fr 1fr 1.05fr;
-    margin: 0;
-    padding-block: 0.5rem;
-    border-bottom: 1px solid var(--sl-color-gray-5);
-  }
-  .sl-markdown-content:has(> :is(picture, .overview)) :is(th, td) {
-    margin: 0;
-    padding: 0.125rem 0.25rem;
-    border-bottom: 0;
-  }
-  .sl-markdown-content:has(> :is(picture, .overview)) :is(th, td):nth-child(4) {
-    grid-column: 1 / -1;
-    color: var(--sl-color-gray-2);
-  }
-}
