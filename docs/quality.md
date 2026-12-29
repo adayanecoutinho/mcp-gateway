@@ -38,7 +38,7 @@ The main groups:
 | Privacy | Marker words are sent through tool and prompt calls | None reaches the output of the gateway or the backend | 0 markers found, in CI |
 | Defence in depth | A request reaches the backend without the assertion | Refused with 401, before any tool runs | `identity.missing`, in CI |
 | Token theft | A used refresh token comes back after the 60-second grace period | Every token from that login is revoked | in CI |
-| Fault handling | A backend times out or cannot be reached | The assistant gets a tool error with a request id and no internal detail | in CI |
+| Fault handling | A backend times out or cannot be reached | The assistant gets a tool error with a request id and no internal detail; unless the tool is read-only, it says the action may have been done and to check before repeating | in CI |
 | Safe start | The configuration has a name collision, a missing key or no mode | The gateway stops before it opens a port | exit code 2, in CI |
 
 ## Operations
@@ -73,6 +73,7 @@ The components and guarantees are in [Architecture](../ARCHITECTURE.md#guarantee
 - **`/health` covers only the gateway.** It answers `ok` even when a backend is down.
 - **The rate limit covers the login endpoints, not tool calls.** It lives in memory and resets on restart.
 - **A tool's own error is audited as `ok`.** The gateway records `backend_error` or `timeout` only when the backend fails to answer properly. When a tool answers "not found", the client sees the error, but the log does not. The same happens when the finance review tools answer that they do not know whether a confirm or a discard was recorded, so the audit log is not an alarm for that case ([ADR 009](adr/009-financas-review-backend.md)).
+- **The "check before repeating" warning can be a false alarm.** The gateway cannot tell a backend it never reached from one that failed after doing the work, so it warns in both cases. A tool without the read-only annotation counts as a write, even if it only reads.
 - **The "yes" before a write is a rule for the model.** The tool descriptions ask for the owner's explicit approval. The scopes limit which client can call a write tool, but the gateway does not check that the owner said yes ([ADR 009](adr/009-financas-review-backend.md)).
 - **The OAuth code is a copy.** A security fix must be applied here and in the knowledge base ([ADR 006](adr/006-own-authorization-server-and-shared-github-login.md)).
 - **The gateway is not the only way to the personal records.** personal-brain also runs [a separate public service](https://github.com/adayanecoutinho/personal-brain/blob/main/ARCHITECTURE.md), with its own login, over the same records.

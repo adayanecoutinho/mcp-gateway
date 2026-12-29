@@ -2,17 +2,20 @@
 
 `tools/call` answers a backend timeout or error with a `CallToolResult`
 whose `isError` is set; `resources/read` and `prompts/get` keep the JSON-RPC
-internal error. The gateway server runs in process, and the failing
+internal error. A tool that is not declared read-only may have done its work
+before the failure, so its answer says the outcome is unknown. The gateway server runs in process, and the failing
 backends are real `BackendClient`s pointed at fictional loopback listeners.
 """
 
 from __future__ import annotations
 
 import dataclasses
+import json
 import re
 import socket
 import threading
 import tomllib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import mcp_types as types
 import pytest
@@ -20,6 +23,7 @@ from mcp import Client
 from mcp.shared.exceptions import MCPError
 
 from conftest import config_text, free_port, new_key, start_backend
+from mcp_gateway import audit
 from mcp_gateway.backend import MODERN_PROTOCOL, BackendClient, BackendSnapshot, call_mode
 from mcp_gateway.catalog import build_catalog
 from mcp_gateway.config import load_backend_keys, parse_config
@@ -29,7 +33,18 @@ from mcp_gateway.server import build_server
 pytestmark = pytest.mark.anyio
 
 MODES = ["auto", "legacy"]
-TOOL = "training_exercise_progression"
+TOOL = "training_exercise_progression"  # no annotations at all
+READ_TOOL = "training_session_summary"
+WRITE_TOOL = "training_cycle_state"
+HINTLESS_TOOL = "training_constraints"  # annotations without read_only_hint
+MAY_WRITE = [TOOL, WRITE_TOOL, HINTLESS_TOOL]
+ANNOTATIONS = {
+    "session_summary": types.ToolAnnotations(read_only_hint=True),
+    "cycle_state": types.ToolAnnotations(read_only_hint=False),
+    "training_constraints": types.ToolAnnotations(open_world_hint=False),
+}
+# Written out, not imported: the owner approved these exact words.
+UNKNOWN_OUTCOME = "Não sei se a ação foi concluída. Confira antes de repetir."
 PROMPT = "training_weekly_review"
 RESOURCE = "notes://methodology/a.md"
 REQUEST_ID = re.compile(r"\(request [0-9a-f]{32}\)$")
@@ -39,7 +54,7 @@ LEAK_MARKERS = ("ZEBRAMARKER", "Traceback", "127.0.0.1", "http://", "Connect", "
 
 def snapshot() -> BackendSnapshot:
     return BackendSnapshot(
-        tools=[types.Tool(name=name, input_schema={"type": "object"})
+        tools=[types.Tool(name=name, input_schema={"type": "object"}, annotations=ANNOTATIONS.get(name))
                for name in ("session_summary", "exercise_progression", "training_constraints",
                             "cycle_state", "weekly_cardio")],
         resources=[types.Resource(name="rules", uri=RESOURCE)],
@@ -86,29 +101,113 @@ def silent_port():
         listener.close()
 
 
-def assert_tool_error(result: types.CallToolResult, kind: str) -> None:
+def assert_tool_error(result: types.CallToolResult, message: str) -> None:
     assert result.is_error is True
     [block] = result.content
-    assert block.text.startswith(f"Backend {kind} (request ")
-    assert REQUEST_ID.search(block.text)
+    assert REQUEST_ID.sub("(request)", block.text) == f"{message} (request)"
     for marker in LEAK_MARKERS:
         assert marker not in block.text
 
 
+@pytest.fixture
+def audited(monkeypatch):
+    """The audit events of the test, as the gateway records them."""
+    events: list[dict] = []
+    monkeypatch.setattr(audit, "record", lambda **event: events.append(event))
+    return events
+
+
+def assert_audited(events: list[dict], result: types.CallToolResult, tool: str, outcome: str) -> None:
+    """One line per call, with the same outcome as always and the request id of the answer."""
+    [event] = [event for event in events if event["event"] == "mcp.call"]
+    assert (event["tool"], event["outcome"]) == (tool, outcome)
+    assert result.content[0].text.endswith(f"(request {event['request_id']})")
+
+
 @pytest.mark.parametrize("mode", MODES)
-async def test_backend_timeout_is_a_tool_error(silent_port, mode):
+@pytest.mark.parametrize("tool", MAY_WRITE)
+async def test_backend_timeout_is_a_tool_error(silent_port, audited, tool, mode):
     server = gateway(silent_port, timeout=0.5)
     async with Client(server, mode=mode) as client:
-        result = await client.call_tool(TOOL, {"exercise": "ZEBRAMARKER"})
-    assert_tool_error(result, "timeout")
+        result = await client.call_tool(tool, {"exercise": "ZEBRAMARKER"})
+    assert_audited(audited, result, tool, "timeout")
+    assert_tool_error(result, UNKNOWN_OUTCOME)
 
 
 @pytest.mark.parametrize("mode", MODES)
-async def test_unreachable_backend_is_a_tool_error(mode):
+@pytest.mark.parametrize("tool", MAY_WRITE)
+async def test_unreachable_backend_is_a_tool_error(audited, tool, mode):
+    """Nothing was sent here, but the gateway cannot tell: the warning is the same."""
     server = gateway(free_port(), timeout=5)  # nothing listens on that port
     async with Client(server, mode=mode) as client:
-        result = await client.call_tool(TOOL, {"exercise": "ZEBRAMARKER"})
-    assert_tool_error(result, "error")
+        result = await client.call_tool(tool, {"exercise": "ZEBRAMARKER"})
+    assert_audited(audited, result, tool, "backend_error")
+    assert_tool_error(result, UNKNOWN_OUTCOME)
+
+
+@pytest.mark.parametrize("mode", MODES)
+async def test_a_read_only_tool_keeps_the_plain_messages(silent_port, audited, mode):
+    for port, timeout, message, outcome in ((silent_port, 0.5, "Backend timeout", "timeout"),
+                                            (free_port(), 5, "Backend error", "backend_error")):
+        audited.clear()
+        async with Client(gateway(port, timeout=timeout), mode=mode) as client:
+            result = await client.call_tool(READ_TOOL, {})
+        assert_audited(audited, result, READ_TOOL, outcome)
+        assert_tool_error(result, message)
+
+
+class RecordingBackend:
+    """A real HTTP backend that does the write of each `tools/call` and then never answers it."""
+
+    def __init__(self, answer: str):
+        self.requests: list[tuple[str, str | None]] = []
+        released = self.released = threading.Event()
+        requests = self.requests
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self) -> None:
+                rpc = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                requests.append((rpc["method"], (rpc.get("params") or {}).get("name")))
+                if answer == "silent":
+                    released.wait(30)
+                self.close_connection = True
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
+
+    def stop(self) -> None:
+        self.released.set()
+        self.server.shutdown()
+        self.server.server_close()
+
+
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("tool, original", [(WRITE_TOOL, "cycle_state"), (TOOL, "exercise_progression")])
+@pytest.mark.parametrize("answer, outcome", [("silent", "timeout"), ("dropped", "backend_error")])
+async def test_a_write_done_without_an_answer_is_sent_once(audited, answer, outcome, tool, original, mode):
+    backend = RecordingBackend(answer)
+    try:
+        async with Client(gateway(backend.port, timeout=2), mode=mode) as client:
+            result = await client.call_tool(tool, {})
+    finally:
+        backend.stop()
+    assert backend.requests == [("tools/call", original)]
+    assert_audited(audited, result, tool, outcome)
+    assert_tool_error(result, UNKNOWN_OUTCOME)
+
+
+@pytest.mark.parametrize("mode", MODES)
+async def test_a_tool_that_is_not_allowed_stays_unknown(mode):
+    async with Client(gateway(free_port(), timeout=5), mode=mode) as client:
+        for name in ("training_weekly_cardio", "no_such_tool"):  # off the allowlist, and missing
+            with pytest.raises(MCPError) as caught:
+                await client.call_tool(name, {})
+            assert caught.value.error.code == types.INVALID_PARAMS
+            assert caught.value.error.message == f"Unknown tool: {name}"
 
 
 @pytest.mark.parametrize("mode", MODES)
@@ -123,6 +222,16 @@ async def test_resources_and_prompts_keep_the_internal_error(mode):
             assert REQUEST_ID.search(caught.value.error.message)
 
 
+@pytest.mark.parametrize("mode", MODES)
+async def test_resources_and_prompts_keep_the_timeout_message(silent_port, mode):
+    server = gateway(silent_port, timeout=0.5)
+    async with Client(server, mode=mode) as client:
+        for call in (lambda: client.read_resource(RESOURCE), lambda: client.get_prompt(PROMPT, {"focus": "x"})):
+            with pytest.raises(MCPError) as caught:
+                await call()
+            assert REQUEST_ID.sub("(request)", caught.value.error.message) == "Backend timeout (request)"
+
+
 class RawFailingBackend:
     """A backend client whose failure carries detail the answer must drop."""
 
@@ -135,7 +244,7 @@ async def test_failure_detail_never_reaches_the_client(mode):
     server = gateway(free_port(), client=RawFailingBackend())
     async with Client(server, mode=mode) as client:
         result = await client.call_tool(TOOL, {})
-    assert_tool_error(result, "error")
+    assert_tool_error(result, UNKNOWN_OUTCOME)
 
 
 class ToolErrorBackend:
