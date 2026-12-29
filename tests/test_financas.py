@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import re
 import sys
+from contextlib import contextmanager
 
 import anyio
 import httpx2
@@ -22,6 +24,7 @@ TOKEN_PREFIX = "fictional-review-token-"
 # Written out, not imported: the owner approved these exact words.
 UNKNOWN_OUTCOME = ("Não sei se a ação foi gravada: a ponte não respondeu como esperado. "
                    "Antes de repetir, espere três minutos e confira a lista de pendentes e a V2.")
+GATEWAY_UNKNOWN_OUTCOME = "Não sei se a ação foi concluída. Confira antes de repetir."
 TRY_AGAIN = "A API de revisão da ponte não respondeu. Tente de novo mais tarde."
 WRITES = {"confirm": lambda client: client.confirm("cap-0001"),
           "discard": lambda client: client.discard("cap-0001")}
@@ -32,7 +35,7 @@ def fresh_token() -> str:
     return TOKEN_PREFIX + new_key()
 
 
-def gateway_config(backend_port: int) -> str:
+def gateway_config(backend_port: int, timeout: float = 20) -> str:
     return f"""
 [gateway]
 instructions_limit = 8000
@@ -43,7 +46,7 @@ prefix = "financas"
 key_env = "GATEWAY_KEY_FINANCAS"
 scopes = ["financas:read", "financas:write"]
 default_tool_scopes = ["financas:read"]
-timeout_seconds = 20
+timeout_seconds = {timeout}
 tools = ["pending_review", "confirm_capture", "discard_capture"]
 prompts = []
 
@@ -440,23 +443,34 @@ async def test_an_explicit_refusal_of_a_write_keeps_its_message(fake_api, action
 
 # --- end to end: client -> gateway -> financas backend -> fake review API -----
 
-def start_financas_backend(tmp_path, key: str, api: FakeReviewApi) -> tuple[Proc, int]:
+# The real entry point with a shorter wait for the bridge, which has no setting of its own.
+IMPATIENT_ADAPTER = """
+import dataclasses, sys
+from financas_backend import server
+load = server.load_review_settings
+server.load_review_settings = lambda env: dataclasses.replace(load(env), timeout_seconds=1.0)
+server.main(sys.argv[1:])
+"""
+
+
+def start_financas_backend(tmp_path, key: str, api: FakeReviewApi,
+                           entry: tuple[str, ...] = ("-m", "financas_backend")) -> tuple[Proc, int]:
     token_file = tmp_path / "review-token"
     token_file.write_text(api.token, "utf-8")
     port = free_port()
     env = base_env(FINANCAS_GATEWAY_KEY=key, FINANCAS_REVIEW_URL=api.url,
                    FINANCAS_REVIEW_TOKEN_FILE=str(token_file))
-    proc = Proc([sys.executable, "-m", "financas_backend", "--port", str(port)], env, tmp_path, "financas")
+    proc = Proc([sys.executable, *entry, "--port", str(port)], env, tmp_path, "financas")
     wait_for_port(port, proc)
     return proc, port
 
 
-@pytest.fixture
-def financas_stack(tmp_path, fake_api, request):
-    client_id = getattr(request, "param", "owner")
+@contextmanager
+def run_financas_stack(tmp_path, fake_api, client_id: str = "owner", *, gateway_timeout: float = 20,
+                       **backend_options):
     key = new_key()
-    backend, backend_port = start_financas_backend(tmp_path, key, fake_api)
-    gateway, gateway_port = run_gateway(tmp_path, gateway_config(backend_port), None,
+    backend, backend_port = start_financas_backend(tmp_path, key, fake_api, **backend_options)
+    gateway, gateway_port = run_gateway(tmp_path, gateway_config(backend_port, gateway_timeout), None,
                                         "--insecure-dev-no-auth", "--dev-client", client_id,
                                         env_extra={"GATEWAY_KEY_FINANCAS": key})
     try:
@@ -464,8 +478,15 @@ def financas_stack(tmp_path, fake_api, request):
         yield {"api": fake_api, "backend": backend, "gateway": gateway, "backend_port": backend_port,
                "url": f"http://127.0.0.1:{gateway_port}/mcp", "key": key}
     finally:
+        fake_api.released.set()  # an adapter still waiting for the bridge can stop at once
         gateway.stop()
         backend.stop()
+
+
+@pytest.fixture
+def financas_stack(tmp_path, fake_api, request):
+    with run_financas_stack(tmp_path, fake_api, getattr(request, "param", "owner")) as stack:
+        yield stack
 
 
 def assert_no_content_in_logs(stack, *values: str) -> None:
@@ -535,6 +556,27 @@ async def test_a_confirm_after_an_unknown_outcome_does_not_record_twice(financas
     audit = [json.loads(line) for line in financas_stack["gateway"].stdout().splitlines() if line.startswith("{")]
     assert [e["outcome"] for e in audit if e.get("tool") == "financas_confirm_capture"] == ["ok", "ok"]
     assert first.is_error and first.content[0].text.endswith(UNKNOWN_OUTCOME)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("options, outcome, expected", [
+    ({"entry": ("-c", IMPATIENT_ADAPTER)}, "ok", re.escape(UNKNOWN_OUTCOME)),
+    ({"gateway_timeout": 4}, "timeout", re.escape(GATEWAY_UNKNOWN_OUTCOME) + r" \(request [0-9a-f]{32}\)"),
+], ids=["adapter-gives-up-first", "gateway-gives-up-first"])
+async def test_a_silent_bridge_gets_one_confirm_and_the_client_gets_a_warning(tmp_path, fake_api, options,
+                                                                             outcome, expected):
+    fake_api.broken[("POST", "/review/cap-0001/confirm")] = "silent"
+    with run_financas_stack(tmp_path, fake_api, **options) as stack:
+        async with Client(stack["url"], mode="auto") as client:
+            result = await client.call_tool("financas_confirm_capture", {"id": "cap-0001"})
+        audit = [json.loads(line) for line in stack["gateway"].stdout().splitlines() if line.startswith("{")]
+    assert [(r.method, r.path) for r in fake_api.requests] == [("POST", "/review/cap-0001/confirm")]
+    assert fake_api.transactions == ["cap-0001"]
+    assert [e["outcome"] for e in audit if e.get("tool") == "financas_confirm_capture"] == [outcome]
+    assert result.is_error
+    # The SDK puts its own prefix before a tool error of the adapter; the gateway's text has none.
+    text = result.content[0].text.removeprefix("Error executing tool confirm_capture: ")
+    assert re.fullmatch(expected, text), text
 
 
 @pytest.mark.anyio

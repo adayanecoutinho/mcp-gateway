@@ -28,6 +28,10 @@ from .policy import ClientView
 ViewResolver = Callable[[ServerRequestContext[Any] | None], ClientView]
 InstructionsSource = Callable[[], str | None]
 
+# The answer when a tool that may write fails or times out: the gateway cannot tell
+# whether the backend did it.
+MSG_UNKNOWN_OUTCOME = "Não sei se a ação foi concluída. Confira antes de repetir."
+
 
 class GatewayServer(Server):
     """Low-level server whose instructions may depend on the current request's token.
@@ -54,6 +58,11 @@ def _request_id() -> str:
     return uuid.uuid4().hex
 
 
+def _may_write(tool: types.Tool) -> bool:
+    """Every tool may write unless its backend declares it read-only."""
+    return tool.annotations is None or tool.annotations.read_only_hint is not True
+
+
 def _elapsed_ms(started: float) -> int:
     return int((time.monotonic() - started) * 1000)
 
@@ -77,13 +86,17 @@ def build_server(resolve_view: ViewResolver, backends: dict[str, BackendClient],
                      outcome="ok", duration_ms=_elapsed_ms(started), request_id=request_id)
 
     async def forward(view: ClientView, *, backend: str, method: str, tool: str | None,
-                      call: Callable[[str], Awaitable[Any]], started: float) -> Any:
+                      call: Callable[[str], Awaitable[Any]], started: float, may_write: bool = False) -> Any:
         """Call the backend; a failure answers with the request id and no detail.
 
         For `tools/call` the failure is a `CallToolResult` with `isError` set,
         as the MCP specification asks, so the model sees it and can recover.
         Other methods fail with a JSON-RPC internal error. A result the
         backend itself marked `isError` is returned unchanged.
+
+        With `may_write` the failure says the outcome is unknown, even when the
+        request never reached the backend: the two cases look the same here.
+        The call is never repeated.
         """
         request_id = _request_id()
         outcome = "ok"
@@ -98,6 +111,8 @@ def build_server(resolve_view: ViewResolver, backends: dict[str, BackendClient],
         finally:
             audit.record(event="mcp.call", client_id=view.client_id, backend=backend, method=method, tool=tool,
                          outcome=outcome, duration_ms=_elapsed_ms(started), request_id=request_id)
+        if may_write:
+            message = f"{MSG_UNKNOWN_OUTCOME} (request {request_id})"
         if method == "tools/call":
             return types.CallToolResult(content=[types.TextContent(type="text", text=message)], is_error=True)
         raise MCPError(code=types.INTERNAL_ERROR, message=message)
@@ -124,6 +139,7 @@ def build_server(resolve_view: ViewResolver, backends: dict[str, BackendClient],
         client = backends[route.backend]
         return await forward(
             view, backend=route.backend, method="tools/call", tool=route.public, started=started,
+            may_write=_may_write(view.catalog.tools[route.public][1]),
             call=lambda rid: client.call_tool(route.original, params.arguments, subject=view.client_id,
                                               scopes=view.scopes_for(route.backend), request_id=rid),
         )

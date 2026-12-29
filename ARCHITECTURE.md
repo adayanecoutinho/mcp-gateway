@@ -175,7 +175,7 @@ sequenceDiagram
       G-->>C: result, unchanged
     end
   end
-  Note over C,B: If the backend fails or times out, the client gets a tool error<br/>with a request id and no detail
+  Note over C,B: If the backend fails or times out, the client gets a tool error<br/>with a request id and no detail. Unless the tool is read-only,<br/>it says the action may have been done
 ```
 
 </div>
@@ -187,6 +187,8 @@ sequenceDiagram
 5. The gateway calls the backend on the internal network, with a fresh assertion for that backend, method and tool. A backend that speaks an older protocol revision also gets a handshake first.
 6. The backend checks the assertion and the scope again, runs the tool and answers.
 7. The gateway returns the result unchanged and writes one audit line: client, backend, method, public tool name, outcome, duration, request id. If the tool itself answers with an error, the client sees it, but the outcome in the log is still `ok`.
+
+If the backend fails or times out, the gateway does not repeat the call. A tool that its backend declares read-only (`readOnlyHint` is `true`) answers "Backend timeout" or "Backend error". Any other tool, including one without that annotation, may have done its work, so it answers "Não sei se a ação foi concluída. Confira antes de repetir." (it does not know whether the action was completed; check before repeating). Both texts end with the request id, which finds the line in the audit log; the outcome there is `timeout` or `backend_error`. Prompts and resources only read, and keep the short messages.
 
 Lists (`tools/list`, `resources/list`, `prompts/list`) follow the same checks and return only the allowed entries, under their public names. Resources are allowed per backend, not one by one.
 
