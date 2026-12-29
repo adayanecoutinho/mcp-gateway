@@ -25,6 +25,7 @@ The main groups:
 | [End to end](../tests/test_e2e.py) | 15 | a real client, gateway and backend, as separate processes |
 | [Backend failures](../tests/test_tool_errors.py) | 15 | timeouts and errors reach the client without internal detail |
 
+- **The assertion check has two copies,** one in the example backend and one in the finance backend. The same unit tests run on both, and [more tests](../tests/test_financas_identity.py) send requests through the finance backend's own check: a repeated, expired or future assertion, another tool, another key, and the current and previous keys.
 - **Two protocol generations.** The main client tests run twice, once with the 2026-07-28 revision and once with the older handshake.
 - **GitHub is faked** in the OAuth tests. Everything else in the login is the real code.
 - **The backends are fictional.** The real training and knowledge-base servers are tested in their own repositories.
