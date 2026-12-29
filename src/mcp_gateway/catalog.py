@@ -18,7 +18,14 @@ from .naming import rewrite_names
 
 
 class CatalogError(Exception):
-    """The backends and the configuration do not fit; the gateway must not start."""
+    """The backends and the configuration do not fit; the gateway must not start.
+
+    `public` is the text that may be printed: without anything a backend sent.
+    """
+
+    def __init__(self, message: str, *, public: str | None = None):
+        super().__init__(message)
+        self.public = message if public is None else public
 
 
 @dataclass(frozen=True)
@@ -92,7 +99,10 @@ def build_catalog(config: GatewayConfig, snapshots: dict[str, BackendSnapshot]) 
         for scheme in sorted(s for s in schemes if s):
             owner = catalog.schemes.get(scheme)
             if owner is not None and owner != name:
-                raise CatalogError(f"resource URI scheme '{scheme}' is used by backends '{owner}' and '{name}'")
+                raise CatalogError(
+                    f"resource URI scheme '{scheme}' is used by backends '{owner}' and '{name}'",
+                    public=f"backends '{owner}' and '{name}' use the same resource URI scheme",
+                )
             catalog.schemes[scheme] = name
         catalog.resources[name] = list(snapshot.resources)
         catalog.resource_templates[name] = list(snapshot.resource_templates)

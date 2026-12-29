@@ -188,7 +188,7 @@ sequenceDiagram
 6. The backend checks the assertion and the scope again, runs the tool and answers.
 7. The gateway returns the result unchanged and writes one audit line: client, backend, method, public tool name, outcome, duration, request id. If the tool itself answers with an error, the client sees it, but the outcome in the log is still `ok`.
 
-If the backend fails or times out, the gateway does not repeat the call. A tool that its backend declares read-only (`readOnlyHint` is `true`) answers "Backend timeout" or "Backend error". Any other tool, including one without that annotation, may have done its work, so it answers "Não sei se a ação foi concluída. Confira antes de repetir." (it does not know whether the action was completed; check before repeating). Both texts end with the request id, which finds the line in the audit log; the outcome there is `timeout` or `backend_error`. Prompts and resources only read, and keep the short messages.
+If the backend fails or times out, the gateway does not repeat the call (the [guarantees](#guarantees) list the exact cases). It does not follow a redirect either: a 3xx answer counts as a failure, because following it would send the call a second time. A tool that its backend declares read-only (`readOnlyHint` is `true`) answers "Backend timeout" or "Backend error". Any other tool, including one without that annotation, may have done its work, so it answers "Não sei se a ação foi concluída. Confira antes de repetir." (it does not know whether the action was completed; check before repeating). Both texts end with the request id, which finds the line in the audit log; the outcome there is `timeout` or `backend_error`. Prompts and resources only read, and keep the short messages.
 
 Lists (`tools/list`, `resources/list`, `prompts/list`) follow the same checks and return only the allowed entries, under their public names. Resources are allowed per backend, not one by one.
 
@@ -269,7 +269,8 @@ The gateway never sees a GitHub password. It keeps codes, tokens and client secr
 - **No token pass-through.** The client token stops at the gateway. Backends receive only a short assertion signed with a key for that backend.
 - **Scopes stay with their backend.** An assertion carries only scopes the target backend declares. A training scope is not sent to the knowledge base, and the other way around.
 - **Checked twice.** A backend refuses a request without a valid assertion and the right scope, even on the internal network.
-- **No content in logs.** Arguments, results, resource URIs, tokens and assertions never reach a log line.
+- **No content in logs.** Arguments, results, resource URIs, tokens, assertions and backend addresses never reach the gateway's output. This includes what its libraries log and the traceback of an unexpected error: only the error types, the code locations, the backend name, the HTTP status and the request id are printed.
+- **A failed call is not sent again.** After a timeout, a lost connection, an error status, a broken answer or a redirect, the gateway does not repeat the call. It follows no redirect, in a call, in a list or at start. In protocol revision 2026-07-28, two answers make the SDK send the call again: a refusal because the headers do not match the tool's schema (sent once more), and an "input required" answer that carries at most a state and requests nothing (sent again up to 10 times). When such an answer requests real input, such as a question to the user, the gateway has none to give, so the call fails and is not sent again.
 - **Coexistence.** The gateway has its own issuer, resource, token store and clients. A token issued by another service is refused, and the other way around.
 - **No silent collisions.** The gateway refuses to start if two public names or two resource URI schemes collide.
 
@@ -283,7 +284,7 @@ The gateway never sees a GitHub password. It keeps codes, tokens and client secr
 | Another container calls a backend directly | the backend answers 401 without a valid assertion | a leaked key allows direct calls to that one backend until it is changed |
 | An assertion is captured | it is valid for at most 60 seconds, for one backend and one call, and backends refuse a repeated one | the arguments are not signed |
 | Text in a result asks the assistant to write | only clients with a write scope can call a write tool | the owner's "yes" is a rule for the model, not a check in the gateway |
-| The logs leak | they hold no arguments, results or tokens | they show which client used which tool, and when |
+| The logs leak | they hold no arguments, results, tokens or backend addresses | they show which client used which tool, and when, and which backend failed |
 | The server is taken over | nothing in this design | the keys and `auth.db` are on that server |
 
 [Quality](docs/quality.md) says which of these have tests, and lists the known limits.
@@ -372,6 +373,7 @@ The gateway does not offer resource subscriptions, sampling, elicitation or `lis
 | `src/mcp_gateway/backend.py` | backend client: stateless MCP requests, each one signed |
 | `src/mcp_gateway/assertion.py` | the `X-Gateway-Assertion` format |
 | `src/mcp_gateway/audit.py` | audit line |
+| `src/mcp_gateway/safe_logging.py` | process logs on stderr: error types, code locations, backend, HTTP status and request id, never content |
 | `src/mcp_gateway/server.py` | MCP edge on the SDK low-level server, `/mcp` and `/health` |
 | `src/mcp_gateway/cli.py` | start-up checks and the three modes: OAuth, local development, private listener |
 | `src/mcp_gateway/auth/` | authorization server copied from the knowledge-base backend: provider, GitHub exchange, `auth.db` store, consent pages, middlewares, `auth` commands |

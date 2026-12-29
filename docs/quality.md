@@ -36,6 +36,8 @@ The main groups:
 |---|---|---|---|
 | Isolation | A client calls a tool it may not use | The answer is the same as for a tool that does not exist | same code and message for 3 names, in both protocol generations, in CI |
 | Privacy | Marker words are sent through tool and prompt calls | None reaches the output of the gateway or the backend | 0 markers found, in CI |
+| Failures without content | A backend answers a call, a read, a list or the start with a broken body that holds marker words, or with a redirect | The gateway logs the backend, the error type and the request id, not the body or the address | 0 markers found, in CI |
+| No repeated write | A backend does the work and answers with a redirect | The gateway does not follow it, and says the action may have been done | one request sent, in both protocol generations, in CI |
 | Defence in depth | A request reaches the backend without the assertion | Refused with 401, before any tool runs | `identity.missing`, in CI |
 | Token theft | A used refresh token comes back after the 60-second grace period | Every token from that login is revoked | in CI |
 | Fault handling | A backend times out or cannot be reached | The assistant gets a tool error with a request id and no internal detail; unless the tool is read-only, it says the action may have been done and to check before repeating | in CI |
@@ -60,7 +62,7 @@ These facts come from checks and tests of the running service. They cannot be ve
 - **Login.** OAuth 2.1 with PKCE. One numeric GitHub account id may log in, and clients are created on the server. There is no open registration.
 - **Tokens.** Bound to the gateway's own address and stored only as digests. Access tokens last one hour, and refresh tokens last 30 days and are replaced at each use.
 - **Backends.** Each request carries a signed assertion that is valid for at most 60 seconds, with one key per backend ([ADR 005](adr/005-identity-assertion-to-backends.md)).
-- **Logs.** No argument, result, resource address or token ([ADR 003](adr/003-audit-log-without-content.md)). Login events carry only a name and an outcome.
+- **Logs.** No argument, result, resource address, backend address or token, also when a library logs an error or the gateway fails ([ADR 003](adr/003-audit-log-without-content.md)). Login events carry only a name and an outcome.
 - **Login endpoints.** 60 requests per minute. A flood that knows the client id but not its secret cannot use up the owner's limit.
 - **Repository.** Examples and tests use fictional data and hosts.
 
@@ -70,6 +72,8 @@ The components and guarantees are in [Architecture](../ARCHITECTURE.md#guarantee
 
 - **Only tools and prompts have a list per client.** A client that holds a backend's default scope can read all of that backend's resources and instructions. Instructions and tool descriptions may name tools the client cannot call.
 - **All backends must be up at start.** The gateway reads their tools once and refuses to start if one does not answer, which leaves the others without access too. A new tool needs a restart.
+- **A backend URL that redirects stops the start.** The gateway follows no redirect, so the configured URL must be the one that answers, with or without the slash at the end ([how to check](deploy.md#7-step-5-private-test-through-the-ssh-tunnel-infra)).
+- **An error's text is not in the logs.** They have its type and, except for a failed backend call, the code it went through. The text can hold content, so the detail must be reproduced with fictional data.
 - **`/health` covers only the gateway.** It answers `ok` even when a backend is down.
 - **The rate limit covers the login endpoints, not tool calls.** It lives in memory and resets on restart.
 - **A tool's own error is audited as `ok`.** The gateway records `backend_error` or `timeout` only when the backend fails to answer properly. When a tool answers "not found", the client sees the error, but the log does not. The same happens when the finance review tools answer that they do not know whether a confirm or a discard was recorded, so the audit log is not an alarm for that case ([ADR 009](adr/009-financas-review-backend.md)).

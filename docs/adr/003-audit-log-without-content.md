@@ -2,6 +2,7 @@
 
 - **Status:** Accepted
 - **Date:** 2026-12-09
+- **Amended:** 2026-12-29, the process logs on stderr (see the last section)
 
 ## Context
 
@@ -32,3 +33,16 @@ A query term can itself be personal information: the name of a medication, a sym
 
 - "Who called what, and when" is answerable from container logs.
 - "What was asked" is not answerable, on purpose. Debugging uses fictional data locally.
+
+## Amendment: the process logs on stderr (2026-12-29)
+
+The audit line never held content, but the rest of the output could. When a backend sent a body that was not valid MCP, the SDK logged the parse error with a piece of that body. A refused redirect was logged with the backend's address, and an unexpected error printed its text.
+
+- **One handler for the whole process.** The SDK, the HTTP client, the ASGI server, Python's warnings and uncaught errors all go through it, on stderr.
+- **It prints only what it can vouch for:** time, level, logger, code location, exception types (with the errno name of a system error), the backend name and the request id of the call in progress, and the HTTP status of a failed call. For an error it adds the module, function and line of each step, for the last 30 steps and the first 10 linked errors, and says when it cut something. It never prints a library's message, its arguments, an exception's text or a source line.
+- **Every failed backend call writes one line** with the backend, the error type, the HTTP status if there was an answer, and the request id, which is also in the audit line and in the answer the client gets. This line has no code locations: the failure is the backend's. When the error is raised in the gateway's own code, the line is an unexpected error instead, with its code locations. An error that the gateway causes but the SDK or the HTTP client raises still counts as a failed backend call.
+- **A failure to log changes nothing else.** The line is lost and a fixed text says so; the client's answer and the audit line stay the same.
+- **The audit line and the login events do not change.** They have their own handlers.
+- **Rejected: silencing the loggers that leak.** The list changes with each library version, and an operator would no longer see the failure.
+- **Rejected: removing the content from the messages.** Many arrive as finished text, so the fixed part and the content cannot be told apart.
+- **Cost.** A message that was useful and harmless is also gone. Its code location says which one it was.

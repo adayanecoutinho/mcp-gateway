@@ -21,8 +21,8 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
-from . import __version__, audit
-from .backend import BackendClient, BackendTimeout
+from . import __version__, audit, safe_logging
+from .backend import BackendClient, BackendFailure, BackendTimeout
 from .policy import ClientView
 
 ViewResolver = Callable[[ServerRequestContext[Any] | None], ClientView]
@@ -105,9 +105,11 @@ def build_server(resolve_view: ViewResolver, backends: dict[str, BackendClient],
         except BackendTimeout:
             outcome = "timeout"
             message = f"Backend timeout (request {request_id})"
-        except Exception:  # noqa: BLE001 - the detail stays out of the answer and the log
+        except Exception as exc:  # noqa: BLE001 - the detail stays out of the answer and the log
             outcome = "backend_error"
             message = f"Backend error (request {request_id})"
+            if not isinstance(exc, BackendFailure):  # the backend client has logged those
+                safe_logging.unexpected_error(exc, backend=backend, request_id=request_id)
         finally:
             audit.record(event="mcp.call", client_id=view.client_id, backend=backend, method=method, tool=tool,
                          outcome=outcome, duration_ms=_elapsed_ms(started), request_id=request_id)

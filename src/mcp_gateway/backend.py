@@ -19,7 +19,7 @@ from mcp.client.client import Client
 from mcp.client.streamable_http import streamable_http_client
 from mcp_types.version import MODERN_PROTOCOL_VERSIONS
 
-from . import assertion
+from . import assertion, safe_logging
 from .config import BackendConfig
 
 MODERN_PROTOCOL = "2026-07-28"
@@ -51,8 +51,18 @@ class BackendFailure(Exception):
     """The backend answered with an error, or could not be reached."""
 
 
+class BackendRedirect(BackendFailure):
+    """The backend answered a request with a redirect, which is never followed."""
+
+
 class AssertionAuth(httpx2.Auth):
-    """Signs each outgoing request for the method and name in its JSON-RPC body."""
+    """Signs each outgoing request for the method and name in its JSON-RPC body.
+
+    `redirected` tells whether a JSON-RPC request got a 3xx answer. The SDK does
+    not report it: some of those answers look like an error, others like a result.
+    `status` is the HTTP status of the last request, or None if it got no answer.
+    An answer to a notification counts for neither.
+    """
 
     requires_request_body = True
 
@@ -62,6 +72,8 @@ class AssertionAuth(httpx2.Auth):
         self._subject = subject
         self._scopes = tuple(scopes)
         self._request_id = request_id
+        self.redirected = False
+        self.status: int | None = None
 
     def auth_flow(self, request: httpx2.Request):
         method, name = "", None
@@ -82,7 +94,14 @@ class AssertionAuth(httpx2.Auth):
                 name=name,
             )
         request.headers[assertion.REQUEST_ID_HEADER] = self._request_id
-        yield request
+        if not method or "id" not in message:
+            yield request
+            return
+        self.status = None
+        response = yield request
+        self.status = response.status_code
+        if 300 <= response.status_code < 400:
+            self.redirected = True
 
 
 @dataclass
@@ -115,18 +134,35 @@ class BackendClient:
             self._key, audience=self.config.name, subject=subject, scopes=scopes, request_id=request_id
         )
         timeout = self.config.timeout_seconds
-        try:
-            with anyio.fail_after(timeout):
-                async with httpx2.AsyncClient(auth=auth, timeout=httpx2.Timeout(timeout)) as http:
-                    transport = streamable_http_client(self.config.url, http_client=http, terminate_on_close=False)
-                    mode = "auto" if discover else call_mode(self.negotiated_version)
-                    async with Client(transport, mode=mode, cache=None) as client:
-                        return await op(client)
-        except TimeoutError:
-            raise BackendTimeout(self.config.name) from None
-        except Exception as exc:  # noqa: BLE001 - any failure is a backend error to the caller
-            # The exception text may echo request content; it is dropped here.
-            raise BackendFailure(f"{self.config.name}: {type(exc).__name__}") from None
+        cause: Exception
+        with safe_logging.backend_call(self.config.name, request_id):
+            try:
+                with anyio.fail_after(timeout):
+                    # The SDK follows a same-origin 307 or 308 by itself and sends the body
+                    # again, so a write would run twice. `max_redirects` is the limit it obeys;
+                    # `follow_redirects` is not.
+                    async with httpx2.AsyncClient(
+                        auth=auth, timeout=httpx2.Timeout(timeout), follow_redirects=False, max_redirects=0
+                    ) as http:
+                        transport = streamable_http_client(
+                            self.config.url, http_client=http, terminate_on_close=False
+                        )
+                        mode = "auto" if discover else call_mode(self.negotiated_version)
+                        async with Client(transport, mode=mode, cache=None) as client:
+                            result = await op(client)
+                if not auth.redirected:
+                    return result
+                cause = BackendRedirect(self.config.name)
+            except TimeoutError:
+                # A redirect whose body never ends also runs out of time.
+                cause = (BackendRedirect if auth.redirected else BackendTimeout)(self.config.name)
+            except Exception as exc:  # noqa: BLE001 - any failure is a backend error to the caller
+                cause = BackendRedirect(self.config.name) if auth.redirected else exc
+            safe_logging.backend_failed(self.config.name, request_id, cause, auth.status)
+        if isinstance(cause, (BackendRedirect, BackendTimeout)):
+            raise cause
+        # The exception text may echo request content; it is dropped here.
+        raise BackendFailure(f"{self.config.name}: {type(cause).__name__}")
 
     async def discover(self, request_id: str) -> BackendSnapshot:
         """Read instructions and lists once, at gateway start."""
