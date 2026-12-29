@@ -11,8 +11,9 @@ import tomllib
 import mcp_types as types
 import pytest
 
+import identity as example_identity
 from conftest import ROOT, config_text, new_key
-from identity import IdentityError, ReplayCache, verify
+from financas_backend import identity as financas_identity
 from mcp_gateway import assertion
 from mcp_gateway.backend import AssertionAuth, BackendSnapshot
 from mcp_gateway.catalog import CatalogError, build_catalog
@@ -141,16 +142,22 @@ def signed(key: bytes, **overrides) -> str:
     return assertion.sign(key, **args)
 
 
-def check(header: str, keys: list[bytes], **overrides):
+@pytest.fixture(params=[example_identity, financas_identity], ids=["example", "financas"])
+def identity(request):
+    """Each copy of the verifier, with its own IdentityError and ReplayCache (ADR 005, 009)."""
+    return request.param
+
+
+def check(identity, header: str | None, keys: list[bytes], **overrides):
     args = dict(audience="training", method="tools/call", name="session_summary",
-                required_scope="training:read", replay=ReplayCache())
+                required_scope="training:read", replay=identity.ReplayCache())
     args.update(overrides)
-    return verify(header, keys, **args)
+    return identity.verify(header, keys, **args)
 
 
-def test_gateway_assertion_verifies_in_backend():
+def test_gateway_assertion_verifies_in_backend(identity):
     key = new_key().encode()
-    claims = check(signed(key), [key])
+    claims = check(identity, signed(key), [key])
     assert claims["sub"] == "local-dev" and claims["iss"] == "mcp-gateway" and claims["v"] == 1
     assert claims["exp"] - claims["iat"] == 60
 
@@ -164,7 +171,7 @@ VECTOR_PAYLOAD = (b'{"v":1,"iss":"mcp-gateway","aud":"training","sub":"example-c
 VECTOR_SIGNATURE = "1YjTd0AF3zyWehFI2dcxdNXW41XfWIgkSkWEv6HRcH0"
 
 
-def test_assertion_matches_training_adr_0012_test_vector():
+def test_assertion_matches_training_adr_0012_test_vector(identity):
     key = assertion.decode_key(VECTOR_KEY_ENV)
     assert key == b"fictional-test-key-for-adr-0012!"
     header = assertion.sign(key, audience="training", subject="example-client", scopes=["training:read"],
@@ -173,7 +180,7 @@ def test_assertion_matches_training_adr_0012_test_vector():
     assert base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)) == VECTOR_PAYLOAD
     assert signature == VECTOR_SIGNATURE
     assert "=" not in header
-    claims = check(header, [key], method="tools/list", name=None, now=1_800_000_010)
+    claims = check(identity, header, [key], method="tools/list", name=None, now=1_800_000_010)
     assert claims["sub"] == "example-client"
 
 
@@ -183,20 +190,26 @@ def test_backend_key_config_loads_the_vector_key():
     assert keys["training"] == b"fictional-test-key-for-adr-0012!"
 
 
-def test_header_method_and_name_must_match_body():
+def test_header_method_and_name_must_match_body(identity):
     key = new_key().encode()
-    with pytest.raises(IdentityError, match="identity.wrong_call"):
-        check(signed(key), [key], header_method="tools/list")
-    with pytest.raises(IdentityError, match="identity.wrong_call"):
-        check(signed(key), [key], header_name="weekly_cardio")
-    assert check(signed(key), [key], header_method="tools/call", header_name="session_summary")
+    with pytest.raises(identity.IdentityError, match="identity.wrong_call"):
+        check(identity, signed(key), [key], header_method="tools/list")
+    with pytest.raises(identity.IdentityError, match="identity.wrong_call"):
+        check(identity, signed(key), [key], header_name="weekly_cardio")
+    assert check(identity, signed(key), [key], header_method="tools/call", header_name="session_summary")
 
 
-def test_each_signature_has_a_fresh_jti():
+def test_each_signature_has_a_fresh_jti(identity):
     key = new_key().encode()
-    replay = ReplayCache()
-    check(signed(key), [key], replay=replay)
-    check(signed(key), [key], replay=replay)  # a new attempt is a new assertion, not a replay
+    replay = identity.ReplayCache()
+    check(identity, signed(key), [key], replay=replay)
+    check(identity, signed(key), [key], replay=replay)  # a new attempt is a new assertion, not a replay
+
+
+def tampered(header: str) -> str:
+    """The same assertion with another first character in the signature, so it always changes."""
+    payload, signature = header.split(".")
+    return f"{payload}.{'B' if signature[0] == 'A' else 'A'}{signature[1:]}"
 
 
 @pytest.mark.parametrize("case, code, status", [
@@ -209,33 +222,33 @@ def test_each_signature_has_a_fresh_jti():
     ("other_method", "identity.wrong_call", 401),
     ("no_scope", "identity.insufficient_scope", 403),
 ])
-def test_backend_refusals(case, code, status):
+def test_backend_refusals(identity, case, code, status):
     key = new_key().encode()
     header = {
         "missing": None,
         "other_key": signed(new_key().encode()),
-        "tampered": signed(key)[:-2] + "AA",
+        "tampered": tampered(signed(key)),
         "audience": signed(key, audience="brain"),
         "expired": signed(key, now=1_000_000),
         "other_tool": signed(key, name="weekly_cardio"),
         "other_method": signed(key, method="prompts/get"),
         "no_scope": signed(key, scopes=["training:write"]),
     }[case]
-    with pytest.raises(IdentityError) as caught:
-        check(header, [key])
+    with pytest.raises(identity.IdentityError) as caught:
+        check(identity, header, [key])
     assert (caught.value.code, caught.value.status) == (code, status)
 
 
-def test_backend_accepts_previous_key_and_refuses_replay():
+def test_backend_accepts_previous_key_and_refuses_replay(identity):
     old, new = new_key().encode(), new_key().encode()
     header = signed(old)
-    replay = ReplayCache()
-    check(header, [new, old], replay=replay)
-    with pytest.raises(IdentityError, match="identity.replayed"):
-        check(header, [new, old], replay=replay)
+    replay = identity.ReplayCache()
+    check(identity, header, [new, old], replay=replay)
+    with pytest.raises(identity.IdentityError, match="identity.replayed"):
+        check(identity, header, [new, old], replay=replay)
 
 
-def test_auth_signs_each_request_for_its_own_method():
+def test_auth_signs_each_request_for_its_own_method(identity):
     import httpx2
 
     key = new_key().encode()
@@ -247,7 +260,7 @@ def test_auth_signs_each_request_for_its_own_method():
         request = httpx2.Request("POST", "http://backend/mcp",
                                  json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
         signed_request = next(auth.auth_flow(request))
-        claims = check(signed_request.headers[assertion.HEADER], [key], method=method, name=name)
+        claims = check(identity, signed_request.headers[assertion.HEADER], [key], method=method, name=name)
         assert claims["method"] == method
         assert signed_request.headers[assertion.REQUEST_ID_HEADER] == "rid"
 
