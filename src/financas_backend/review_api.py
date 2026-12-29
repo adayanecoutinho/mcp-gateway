@@ -5,9 +5,14 @@ Contract, on the internal Docker network:
 - `GET  /review/pending` -> {"items": [{id, date, merchant, amount, card, suggestedCategory, reason}]};
   `card` and `suggestedCategory` may be null
 - `POST /review/{id}/confirm`, optional body {categoryName?, type?: "expense" | "income", purchaseDate?}
+  -> {id, transactionId, type, categoryId}
+- `POST /review/{id}/discard` -> {id, status: "discarded"}
 - Errors: {"error": "<code>"}. On 400 and 409 the code picks a fixed message
   from a closed list; an unknown code keeps the generic message of its status.
-- `POST /review/{id}/discard`
+
+A write is done only when the answer carries the id of that capture. When the
+request may have reached the bridge and no such answer or refusal came back, the
+message says the outcome is unknown and never tells the owner to just try again.
 
 Every request carries `Authorization: Bearer <token>`. The token is read from a
 file and never reaches a log line, a tool result or an error message. Errors
@@ -78,6 +83,8 @@ V2_BRIDGE_ERRORS = {
 _DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 MSG_UNAVAILABLE = "A API de revisão da ponte não respondeu. Tente de novo mais tarde."
+MSG_UNKNOWN_OUTCOME = ("Não sei se a ação foi gravada: a ponte não respondeu como esperado. "
+                       "Antes de repetir, espere três minutos e confira a lista de pendentes e a V2.")
 MSG_CREDENTIAL = "A API de revisão recusou a credencial do backend financas."
 MSG_NOT_FOUND = "Captura não encontrada ou já revisada."
 MSG_CONFLICT = "A captura já foi revisada."
@@ -108,6 +115,11 @@ ERROR_CODES = {
                        "da ponte não aceita escolher o cartão. Peça à dona que escolha o cartão e "
                        "confirme na V2.",
 }
+
+
+# Raised before any byte of the request leaves, so repeating is safe. After any other
+# transport error a write may have been recorded.
+_NOT_SENT = (httpx2.ConnectError, httpx2.ConnectTimeout, httpx2.PoolTimeout)
 
 
 class ReviewError(Exception):
@@ -188,14 +200,17 @@ class ReviewClient:
         )
 
     async def _request(self, method: str, path: str, body: dict | None = None) -> httpx2.Response:
+        write = method != "GET"
         try:
             async with self._client() as client:
                 if body:
                     response = await client.request(method, path, json=body)
                 else:
                     response = await client.request(method, path)
-        except httpx2.HTTPError:
+        except _NOT_SENT:
             raise ReviewError(MSG_UNAVAILABLE) from None
+        except httpx2.HTTPError:
+            raise ReviewError(MSG_UNKNOWN_OUTCOME if write else MSG_UNAVAILABLE) from None
         status = response.status_code
         if 200 <= status < 300:
             return response
@@ -212,8 +227,19 @@ class ReviewClient:
         if status == 422:
             raise ReviewError(MSG_REFUSED)
         if status >= 500:
-            raise ReviewError(MSG_UNAVAILABLE)
-        raise ReviewError(MSG_UNEXPECTED)
+            raise ReviewError(MSG_UNKNOWN_OUTCOME if write else MSG_UNAVAILABLE)
+        # Any other 4xx refuses the request; a 3xx says nothing about the write.
+        raise ReviewError(MSG_UNKNOWN_OUTCOME if write and status < 400 else MSG_UNEXPECTED)
+
+    async def _write(self, capture_id: str, action: str, body: dict | None = None) -> None:
+        """Send one write, once; only an answer with the id of this capture is a success."""
+        response = await self._request("POST", f"/review/{quote(check_id(capture_id), safe='')}/{action}", body)
+        try:
+            data = response.json()
+        except ValueError:
+            data = None
+        if not isinstance(data, dict) or data.get("id") != capture_id:
+            raise ReviewError(MSG_UNKNOWN_OUTCOME)
 
     async def pending(self) -> list[dict]:
         response = await self._request("GET", "/review/pending")
@@ -228,11 +254,11 @@ class ReviewClient:
 
     async def confirm(self, capture_id: str, category_name: str | None = None,
                       capture_type: str | None = None, purchase_date: str | None = None) -> None:
-        path = f"/review/{quote(check_id(capture_id), safe='')}/confirm"
-        await self._request("POST", path, confirm_body(category_name, capture_type, purchase_date))
+        check_id(capture_id)
+        await self._write(capture_id, "confirm", confirm_body(category_name, capture_type, purchase_date))
 
     async def discard(self, capture_id: str) -> None:
-        await self._request("POST", f"/review/{quote(check_id(capture_id), safe='')}/discard")
+        await self._write(capture_id, "discard")
 
 
 # --- text of the tool results -------------------------------------------------
