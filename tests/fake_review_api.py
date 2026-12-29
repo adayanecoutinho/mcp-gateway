@@ -4,7 +4,7 @@ It follows the contract the financas backend uses: `GET /review/pending` (an env
 `POST /review/{id}/confirm` with an optional JSON body and
 `POST /review/{id}/discard`, each behind `Authorization: Bearer <token>`.
 Every value is fictional. Requests are recorded so tests can check what the
-backend sent.
+backend sent, and so are the transactions each confirm creates.
 """
 
 from __future__ import annotations
@@ -48,6 +48,12 @@ class FakeReviewApi:
     statuses: dict[tuple[str, str], int] = field(default_factory=dict)
     # (method, path) -> (status, error code) answered as {"error": code}, as the bridge does.
     errors: dict[tuple[str, str], tuple[int, str]] = field(default_factory=dict)
+    # (method, path) -> how to spoil the answer after the action is done: "silent", "dropped",
+    # "truncated", or a (status, raw body) pair.
+    broken: dict[tuple[str, str], str | tuple[int, bytes]] = field(default_factory=dict)
+    released: threading.Event = field(default_factory=threading.Event)
+    # The id of the capture behind each transaction, one entry per confirm that was recorded.
+    transactions: list[str] = field(default_factory=list)
     requests: list[Recorded] = field(default_factory=list)
     server: ThreadingHTTPServer | None = None
 
@@ -65,9 +71,22 @@ class FakeReviewApi:
 
             def _answer(self, status: int, payload: object | None = None) -> None:
                 data = b"" if payload is None else json.dumps(payload).encode()
+                length = len(data)
+                broken = api.broken.get((self.command, self.path))
+                if broken in ("silent", "dropped"):
+                    if broken == "silent":
+                        api.released.wait(30)
+                    self.close_connection = True
+                    return
+                if broken == "truncated":
+                    length += 500
+                    self.close_connection = True
+                elif broken is not None:
+                    status, data = broken
+                    length = len(data)
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Content-Length", str(length))
                 self.end_headers()
                 self.wfile.write(data)
 
@@ -92,12 +111,17 @@ class FakeReviewApi:
                     return
                 match = _CAPTURE_PATH.match(self.path)
                 if self.command == "POST" and match:
-                    capture_id = match.group(1)
+                    capture_id, action = match.groups()
                     if not any(item["id"] == capture_id for item in api.pending):
                         self._answer(404, {"error": "not found"})
                         return
                     api.pending = [item for item in api.pending if item["id"] != capture_id]
-                    self._answer(200, {"ok": True})
+                    if action == "discard":
+                        self._answer(200, {"id": capture_id, "status": "discarded"})
+                        return
+                    api.transactions.append(capture_id)
+                    self._answer(200, {"id": capture_id, "transactionId": f"tx-{len(api.transactions)}",
+                                       "type": "expense", "categoryId": "cat-0001"})
                     return
                 self._answer(404, {"error": "no route"})
 
@@ -105,10 +129,11 @@ class FakeReviewApi:
             do_POST = _handle
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
         return self
 
     def stop(self) -> None:
+        self.released.set()
         if self.server is not None:
             self.server.shutdown()
             self.server.server_close()

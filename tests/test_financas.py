@@ -19,6 +19,12 @@ from mcp_gateway import assertion
 
 # A fictional review API token, generated per test run and never stored.
 TOKEN_PREFIX = "fictional-review-token-"
+# Written out, not imported: the owner approved these exact words.
+UNKNOWN_OUTCOME = ("Não sei se a ação foi gravada: a ponte não respondeu como esperado. "
+                   "Antes de repetir, espere três minutos e confira a lista de pendentes e a V2.")
+TRY_AGAIN = "A API de revisão da ponte não respondeu. Tente de novo mais tarde."
+WRITES = {"confirm": lambda client: client.confirm("cap-0001"),
+          "discard": lambda client: client.discard("cap-0001")}
 PUBLIC_TOOLS = {"financas_pending_review", "financas_confirm_capture", "financas_discard_capture"}
 
 
@@ -213,7 +219,7 @@ async def test_client_follows_the_contract(fake_api):
 @pytest.mark.parametrize("status, message", [
     (401, review_api.MSG_CREDENTIAL), (403, review_api.MSG_CREDENTIAL), (404, review_api.MSG_NOT_FOUND),
     (409, review_api.MSG_CONFLICT), (400, review_api.MSG_REFUSED), (422, review_api.MSG_REFUSED),
-    (500, review_api.MSG_UNAVAILABLE),
+    (500, UNKNOWN_OUTCOME),
     (418, review_api.MSG_UNEXPECTED),
 ])
 async def test_api_errors_become_fixed_messages(fake_api, status, message):
@@ -315,6 +321,123 @@ async def test_unreachable_api_is_a_fixed_message():
         await client.pending()
 
 
+# --- a write whose outcome is unknown -------------------------------------------
+
+def review_client(api: FakeReviewApi, timeout: float = 5.0) -> ReviewClient:
+    return ReviewClient(ReviewSettings(api.url, api.token, timeout_seconds=timeout))
+
+
+async def outcome(call) -> str:
+    """The error message of a call, or "ok" when it reports success."""
+    try:
+        await call
+    except ReviewError as exc:
+        return str(exc)
+    return "ok"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("action", WRITES)
+@pytest.mark.parametrize("broken", ["silent", "dropped", "truncated"])
+async def test_a_write_without_a_whole_answer_is_unknown_and_sent_once(fake_api, action, broken):
+    path = f"/review/cap-0001/{action}"
+    fake_api.broken[("POST", path)] = broken
+    message = await outcome(WRITES[action](review_client(fake_api, timeout=0.5)))
+    assert [(r.method, r.path) for r in fake_api.requests] == [("POST", path)]
+    assert "cap-0001" not in [item["id"] for item in fake_api.pending]  # the bridge did record it
+    assert message == UNKNOWN_OUTCOME
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("action", WRITES)
+@pytest.mark.parametrize("status", [500, 502, 503, 504])
+async def test_a_write_answered_with_5xx_is_unknown(fake_api, action, status):
+    fake_api.broken[("POST", f"/review/cap-0001/{action}")] = (status, b'{"error": "SECRETBODYMARKER"}')
+    assert await outcome(WRITES[action](review_client(fake_api))) == UNKNOWN_OUTCOME
+    assert len(fake_api.requests) == 1
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("action", WRITES)
+@pytest.mark.parametrize("status, body", [
+    (200, b"<html>SECRETBODYMARKER</html>"),
+    (200, b"\xff\xfe\xfa"),
+    (200, b""),
+    (204, b""),
+    (200, b"[]"),
+    (200, b'"cap-0001"'),
+    (200, b'{"ok": true}'),
+    (200, b'{"id": null}'),
+    (200, b'{"id": "cap-0002", "status": "discarded"}'),
+    (302, b""),
+], ids=["html", "not-utf8", "empty", "no-content", "list", "string", "no-id", "null-id", "other-id", "redirect"])
+async def test_a_write_answer_without_the_capture_id_is_unknown(fake_api, action, status, body):
+    fake_api.broken[("POST", f"/review/cap-0001/{action}")] = (status, body)
+    assert await outcome(WRITES[action](review_client(fake_api))) == UNKNOWN_OUTCOME
+    assert len(fake_api.requests) == 1
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("action", WRITES)
+async def test_only_the_id_of_a_write_answer_is_checked(fake_api, action):
+    fake_api.broken[("POST", f"/review/cap-0001/{action}")] = (200, b'{"id": "cap-0001"}')
+    assert await outcome(WRITES[action](review_client(fake_api))) == "ok"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("action", WRITES)
+@pytest.mark.parametrize("error, expected", [
+    (httpx2.ConnectError, TRY_AGAIN), (httpx2.ConnectTimeout, TRY_AGAIN), (httpx2.PoolTimeout, TRY_AGAIN),
+    (httpx2.ReadTimeout, UNKNOWN_OUTCOME), (httpx2.WriteTimeout, UNKNOWN_OUTCOME),
+    (httpx2.ReadError, UNKNOWN_OUTCOME), (httpx2.WriteError, UNKNOWN_OUTCOME),
+    (httpx2.CloseError, UNKNOWN_OUTCOME), (httpx2.RemoteProtocolError, UNKNOWN_OUTCOME),
+    (httpx2.LocalProtocolError, UNKNOWN_OUTCOME), (httpx2.ProxyError, UNKNOWN_OUTCOME),
+    (httpx2.DecodingError, UNKNOWN_OUTCOME),
+])
+async def test_only_an_error_before_sending_lets_a_write_be_repeated(action, error, expected):
+    sent = []
+
+    def fail(request):
+        sent.append(request)
+        raise error("SECRETBODYMARKER")
+
+    def client():
+        return ReviewClient(ReviewSettings("http://review.invalid", "x" * 20), transport=httpx2.MockTransport(fail))
+
+    assert await outcome(WRITES[action](client())) == expected
+    assert len(sent) == 1
+    assert await outcome(client().pending()) == TRY_AGAIN
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("action", WRITES)
+async def test_a_write_to_a_closed_port_may_be_repeated(action):
+    client = ReviewClient(ReviewSettings(f"http://127.0.0.1:{free_port()}", "x" * 20, timeout_seconds=2))
+    assert await outcome(WRITES[action](client)) == TRY_AGAIN
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("broken, expected", [
+    ("silent", TRY_AGAIN), ("dropped", TRY_AGAIN), ("truncated", TRY_AGAIN),
+    ((500, b""), TRY_AGAIN), ((503, b""), TRY_AGAIN),
+    ((200, b"<html>"), review_api.MSG_UNEXPECTED), ((302, b""), review_api.MSG_UNEXPECTED),
+], ids=["silent", "dropped", "truncated", "500", "503", "html", "redirect"])
+async def test_the_pending_list_keeps_its_messages(fake_api, broken, expected):
+    fake_api.broken[("GET", "/review/pending")] = broken
+    assert await outcome(review_client(fake_api, timeout=0.5).pending()) == expected
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("action", WRITES)
+@pytest.mark.parametrize("status, expected", [
+    (400, review_api.MSG_REFUSED), (401, review_api.MSG_CREDENTIAL), (403, review_api.MSG_CREDENTIAL),
+    (404, review_api.MSG_NOT_FOUND), (409, review_api.MSG_CONFLICT), (422, review_api.MSG_REFUSED),
+])
+async def test_an_explicit_refusal_of_a_write_keeps_its_message(fake_api, action, status, expected):
+    fake_api.statuses[("POST", f"/review/cap-0001/{action}")] = status
+    assert await outcome(WRITES[action](review_client(fake_api))) == expected
+
+
 # --- end to end: client -> gateway -> financas backend -> fake review API -----
 
 def start_financas_backend(tmp_path, key: str, api: FakeReviewApi) -> tuple[Proc, int]:
@@ -395,6 +518,23 @@ async def test_owner_reviews_captures_through_the_gateway(financas_stack):
         ("/review/cap-0004/confirm", {"purchaseDate": "2026-11-28"}),
     ]
     assert_no_content_in_logs(financas_stack, "ZEBRAMARKER", "cap-0001", "Mercado", "Padaria")
+
+
+@pytest.mark.anyio
+async def test_a_confirm_after_an_unknown_outcome_does_not_record_twice(financas_stack):
+    api = financas_stack["api"]
+    api.broken[("POST", "/review/cap-0001/confirm")] = "dropped"
+    async with Client(financas_stack["url"], mode="auto") as client:
+        first = await client.call_tool("financas_confirm_capture", {"id": "cap-0001"})
+        assert api.transactions == ["cap-0001"] and len(api.requests) == 1
+        api.broken.clear()
+        second = await client.call_tool("financas_confirm_capture", {"id": "cap-0001"})
+    assert second.is_error and "já revisada" in second.content[0].text
+    assert api.transactions == ["cap-0001"]
+    # Known limit (docs/quality.md): the adapter answered, so the audit says ok both times.
+    audit = [json.loads(line) for line in financas_stack["gateway"].stdout().splitlines() if line.startswith("{")]
+    assert [e["outcome"] for e in audit if e.get("tool") == "financas_confirm_capture"] == ["ok", "ok"]
+    assert first.is_error and first.content[0].text.endswith(UNKNOWN_OUTCOME)
 
 
 @pytest.mark.anyio
