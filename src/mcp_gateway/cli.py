@@ -181,11 +181,17 @@ async def prepare(args: argparse.Namespace, *, github=None):
     for name, client in backends.items():
         try:
             snapshots[name] = await client.discover(uuid.uuid4().hex)
-        except BackendRedirect:
-            raise StartupRefused(f"backend '{name}' cannot be used: its configured URL answers with a redirect. "
-                                 "Configure the URL that answers directly", EXIT_BACKEND) from None
         except (BackendFailure, BackendTimeout) as exc:
-            raise StartupRefused(f"backend '{name}' is not reachable: {type(exc).__name__}", EXIT_BACKEND) from None
+            reasons = []
+            if isinstance(exc, BackendRedirect):
+                reasons.append(f"backend '{name}' cannot be used: its configured URL answers with a redirect. "
+                               "Configure the URL that answers directly")
+            if exc.by_gateway:
+                reasons.append(f"the gateway failed while reading backend '{name}': the error is in the gateway, "
+                               "and the log shows where")
+            if not reasons:
+                reasons.append(f"backend '{name}' is not reachable: {type(exc).__name__}")
+            raise StartupRefused(". Also, ".join(reasons), EXIT_BACKEND) from None
     try:
         catalog = build_catalog(config, snapshots)
     except CatalogError as exc:

@@ -52,37 +52,38 @@ def type_name(exc: BaseException) -> str:
     return f"{name}[{code}]" if code else name
 
 
-def _leaves(exc: BaseException) -> tuple[list[BaseException], bool]:
-    """The errors inside nested exception groups, and whether the search was cut."""
-    leaves, waiting, visited = [], [exc], 0
-    while waiting and visited < MAX_GROUP_MEMBERS:
+def _members(exc: BaseException) -> tuple[list[BaseException], bool]:
+    """`exc` and, for a group, all that it holds at any depth; and whether the search was cut."""
+    members, waiting = [], [exc]
+    while waiting and len(members) < MAX_GROUP_MEMBERS:
         current = waiting.pop()
-        visited += 1
+        members.append(current)
         if isinstance(current, BaseExceptionGroup):
             waiting.extend(reversed(current.exceptions))
-        else:
-            leaves.append(current)
-    return leaves, bool(waiting)
+    return members, bool(waiting)
 
 
 def error_types(exc: BaseException) -> str:
     """The types behind `exc`; an exception group hides them, so it is opened."""
-    leaves, cut = _leaves(exc)
+    members, cut = _members(exc)
+    leaves = [member for member in members if not isinstance(member, BaseExceptionGroup)]
     names = list(dict.fromkeys(type_name(leaf) for leaf in leaves or [exc]))
     return ",".join([*names, "...cut"] if cut else names)
 
 
-def _raised_by_gateway(exc: BaseException) -> bool:
+def raised_by_gateway(exc: BaseException) -> bool:
     """Whether the gateway's own code raised `exc`, directly or in a standard library call.
+
+    For a group, it is enough that the gateway raised the group or one of its members.
 
     A failure of the backend is raised by the SDK or the HTTP client instead, or
     by the gateway with an exception class of its own.
     """
-    for leaf in _leaves(exc)[0]:
-        if type(leaf).__module__.partition(".")[0] == __package__:
+    for member in _members(exc)[0]:
+        if type(member).__module__.partition(".")[0] == __package__:
             continue
         modules = [str(frame.f_globals.get("__name__")).partition(".")[0]
-                   for frame, _ in traceback.walk_tb(leaf.__traceback__)]
+                   for frame, _ in traceback.walk_tb(member.__traceback__)]
         origin = next((name for name in reversed(modules) if name not in sys.stdlib_module_names), None)
         if origin == __package__:
             return True
@@ -177,13 +178,7 @@ def _log(level: int, text: str, *, exc: BaseException | None = None, **extra: ob
 
 
 def backend_failed(backend: str, request_id: str, exc: BaseException, status: int | None = None) -> None:
-    """One line for a failed backend call: backend, request, HTTP status if it answered, type of error.
-
-    An error in the gateway's own code is reported as one, with its code locations.
-    """
-    if _raised_by_gateway(exc):
-        unexpected_error(exc, backend=backend, request_id=request_id)
-        return
+    """One line for a failed backend call: backend, request, HTTP status if it answered, type of error."""
     _log(logging.WARNING, "backend call failed", backend_call=(backend, request_id), status=status, failure=exc)
 
 
