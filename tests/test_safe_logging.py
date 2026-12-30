@@ -15,11 +15,13 @@ import anyio
 import pytest
 from mcp import Client
 
-from conftest import DEV_ARGS, base_env, config_text, free_port, new_key
+from conftest import (
+    DEV_ARGS, QUICK_CHECKS, assert_only_the_notice, base_env, config_text, free_port, new_key, run_gateway,
+    start_backend,
+)
 from faulty_backend import Fault, FaultyBackend
 from mcp_gateway import backend, safe_logging
 from mcp_gateway.backend import BackendClient, BackendFailure, BackendRedirect, BackendTimeout
-from mcp_gateway.cli import EXIT_BACKEND, StartupRefused, parse_args, prepare
 from mcp_gateway.config import parse_config
 from test_tool_errors import (  # noqa: F401 - `audited` is a fixture
     READ_TOOL, UNKNOWN_OUTCOME, WRITE_TOOL, assert_audited, assert_tool_error, audited, gateway,
@@ -115,6 +117,14 @@ async def test_a_failure_in_the_formatter_keeps_the_answer_and_the_audit(audited
     assert_tool_error(result, UNKNOWN_OUTCOME)
     assert_audited(audited, result, WRITE_TOOL, "backend_error")
     assert set(stderr.getvalue().splitlines()) == {"mcp-gateway: a log line could not be written"}
+
+
+def test_the_line_about_a_lost_line_shows_nothing_of_the_error(capsys):
+    def broken(*args, **kwargs):
+        raise RuntimeError("ZEBRAMARKER")
+
+    safe_logging.attempt(broken, "ZEBRAMARKER", backend="ZEBRAMARKER")
+    assert capsys.readouterr() == ("", "mcp-gateway: a log line could not be written\n")
 
 
 async def test_calls_at_the_same_time_keep_their_backend_and_request(stderr):
@@ -265,21 +275,35 @@ async def op(client):
     assert "ZEBRAMARKER" not in text and "/moved" not in text
 
 
-@pytest.mark.parametrize("failure", [BackendFailure, BackendTimeout, BackendRedirect])
-async def test_a_start_refused_by_a_gateway_error_says_so(tmp_path, monkeypatch, failure):
-    async def discover(self, request_id):
-        error = failure("ZEBRAMARKER")
-        error.by_gateway = True
-        raise error
+GATEWAY_ERROR = """
+from mcp_gateway import backend
+real = backend.BackendClient._with_client
+async def failing(self, op, **kwargs):
+    async def broken_op(client):
+        await op(client)
+        return backend.assertion.sign(None, audience="a", subject="b", scopes=[], method="c", name=None)
+    return await real(self, broken_op, **kwargs)
+backend.BackendClient._with_client = failing
+"""
 
-    monkeypatch.setattr(BackendClient, "discover", discover)
-    monkeypatch.setenv("GATEWAY_KEY_TRAINING", new_key())
-    path = tmp_path / "gateway.toml"
-    path.write_text(config_text(1), "utf-8")
-    with pytest.raises(StartupRefused) as refused:
-        await prepare(parse_args(["--config", str(path), *DEV_ARGS]))
-    redirect = ("backend 'training' cannot be used: its configured URL answers with a redirect. Configure the URL "
-                "that answers directly. Also, ") if failure is BackendRedirect else ""
-    assert str(refused.value) == (redirect + "the gateway failed while reading backend 'training': the error is in the gateway, "
-                                  "and the log shows where")
-    assert refused.value.code == EXIT_BACKEND
+
+@pytest.mark.parametrize("fault, state, reason", [
+    (None, "not answering yet", r"the error is in the gateway: \S+ at mcp_gateway\.assertion\.sign:\d+"),
+    (Fault(307, headers={"Location": "/moved"}), "isolated",
+     "its configured URL answers with a redirect. Configure the URL that answers directly"),
+])
+async def test_a_gateway_error_at_start_says_so(tmp_path, fault, state, reason):
+    key = new_key()
+    real, real_port = start_backend(tmp_path, key)
+    faulty = FaultyBackend(real_port)
+    if fault:
+        faulty.faults["tools/list"] = fault
+    proc, port = run_gateway(tmp_path, config_text(faulty.port), key, *DEV_ARGS, times=QUICK_CHECKS,
+                             patch=GATEWAY_ERROR)
+    try:
+        shown = await assert_only_the_notice(proc, port, faulty, state, reason)
+    finally:
+        proc.stop()
+        faulty.stop()
+        real.stop()
+    assert "/moved" not in shown and key not in shown

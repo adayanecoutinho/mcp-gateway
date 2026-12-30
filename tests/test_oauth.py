@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlparse
 
+import anyio
 import httpx2
 import mcp_types as types
 import pytest
@@ -28,8 +29,9 @@ from mcp import Client
 from mcp.client.streamable_http import streamable_http_client
 from mcp.shared.exceptions import MCPError
 
-from conftest import config_text, new_key, start_backend
-from mcp_gateway.backend import BackendClient, BackendSnapshot
+from conftest import NOTICE, config_text, new_key, start_backend
+from mcp_gateway import services
+from mcp_gateway.backend import BackendClient, BackendFailure, BackendSnapshot
 from mcp_gateway.auth.cli import run_auth_command
 from mcp_gateway.auth.config import load_auth_config, missing_auth_settings
 from mcp_gateway.auth.github import FakeGitHubIdentity, HttpxGitHubIdentity
@@ -77,6 +79,11 @@ scopes = ["brain:training:read", "brain:health:read", "brain:training:write", "b
 default_tool_scopes = ["brain:training:read", "brain:health:read"]
 tools = ["search", "read_entry", "open_items"]
 prompts = []
+resource_schemes = []
+
+[backends.brain.unavailable]
+tool = "open_items"
+notice = "The fictional records are unavailable or did not answer. Do not assume that nothing is recorded."
 
 [clients.claude]
 scopes = ["training:read", "brain:training:read", "brain:health:read"]
@@ -1030,3 +1037,53 @@ def test_auth_subcommand_flags_are_not_abbreviated(tmp_path, capsys):
     with pytest.raises(SystemExit):
         run_auth_command(["revoke-all", "--auth", str(tmp_path / "auth.db")], {})
     assert not (tmp_path / "auth.db").exists()
+
+
+async def test_the_state_of_the_backends_needs_no_token_and_names_none(gw):
+    answer = await gw.http.get("/health/services")
+    assert (answer.status_code, answer.json()) == (200, {"status": "ok", "affected": 0})
+
+
+@pytest.mark.parametrize("up_at_start", [True, False])
+async def test_a_backend_that_falls_and_comes_back_is_seen_through_oauth(tmp_path, monkeypatch, backend, up_at_start):
+    """The public mode has its own wiring: the background checks run, and a token reads the current catalog."""
+    monkeypatch.setattr(services, "ACTIVE_SECONDS", 0.1)
+    monkeypatch.setattr(services, "RETRY_SECONDS", 0.1)
+    up, original = up_at_start, BackendClient.discover
+
+    async def discover(self, request_id: str):
+        if not up:
+            raise BackendFailure("training")
+        return await original(self, request_id)
+
+    monkeypatch.setattr(BackendClient, "discover", discover)
+    async with running_gateway(tmp_path, monkeypatch, backend) as gw:
+        token = (await full_login(gw))["access_token"]
+
+        async def look() -> tuple[str, dict[str, str], str]:
+            """Instructions, tools and the answer of the notice tool, for a new client with the same token."""
+            http = httpx2.AsyncClient(transport=gw.http._transport, base_url=PUBLIC_URL,
+                                      headers={"Authorization": f"Bearer {token}"})
+            async with http:
+                transport = streamable_http_client(RESOURCE, http_client=http, terminate_on_close=False)
+                async with Client(transport, mode="auto") as client:
+                    tools = {tool.name: tool.description for tool in (await client.list_tools()).tools}
+                    answer = await client.call_tool("training_constraints", {})
+                    return client.instructions, tools, answer.content[0].text
+
+        async def wait_for_status(status: int) -> None:
+            with anyio.fail_after(20):
+                while (await gw.http.get("/health/services")).status_code != status:
+                    await anyio.sleep(0.05)
+
+        seen_before = up_at_start
+        for up in ([True, False, True] if up_at_start else [False, True, False]):
+            await wait_for_status(200 if up else 503)
+            instructions, tools, answer = await look()
+            assert (NOTICE in instructions) is not up
+            assert ("Fictional training data. Before planning" in instructions) is up
+            assert tools["training_constraints"].startswith(NOTICE) is not up
+            assert ("training_cycle_state" in tools) is (up or seen_before)  # the last list stays after a fall
+            if up:
+                assert answer.startswith("Fictional restriction: ")
+            seen_before = seen_before or up

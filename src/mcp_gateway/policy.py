@@ -14,7 +14,7 @@ from dataclasses import dataclass
 
 import mcp_types as types
 
-from .catalog import Catalog, Route
+from .catalog import Catalog, Route, State
 from .config import ClientConfig, GatewayConfig
 
 PREAMBLE = (
@@ -25,8 +25,24 @@ PREAMBLE = (
 TRUNCATION_MARKER = "\n...[truncated by the gateway]"
 
 
+def _section(backend: str, text: str) -> str:
+    return f"## Backend: {backend}\n\n{text.strip()}"
+
+
+def notices_length(config: GatewayConfig) -> int:
+    """The size of the instructions when every backend is down, with room for the truncation marker."""
+    parts = [PREAMBLE, *(_section(backend.name, backend.notice) for backend in config.backends.values())]
+    return len("\n\n".join(parts)) + len(TRUNCATION_MARKER)
+
+
 @dataclass(frozen=True)
 class ClientView:
+    """One client and one catalog, fixed for the whole request.
+
+    Permissions come from the configuration only, so they are the same whether
+    a backend is up, down or was never seen (ADR 011).
+    """
+
     client: ClientConfig
     config: GatewayConfig
     catalog: Catalog
@@ -35,23 +51,17 @@ class ClientView:
     def client_id(self) -> str:
         return self.client.client_id
 
-    def _holds_any(self, required: tuple[str, ...]) -> bool:
-        return bool(set(required) & self.client.scopes)
-
     def can_see_backend(self, backend: str) -> bool:
         """Resources, prompts and instructions: one scope of the backend default."""
-        return self._holds_any(self.config.backends[backend].default_tool_scopes)
+        return self.client.may_use_default(self.config.backends[backend])
 
     def scopes_for(self, backend: str) -> list[str]:
         """Only the client's scopes that belong to this backend (sent in the assertion)."""
         return sorted(self.client.scopes & set(self.config.backends[backend].scopes))
 
     def tool(self, public: str) -> Route | None:
-        entry = self.catalog.tools.get(public)
-        if entry is None or public not in self.client.tools:
-            return None
-        route = entry[0]
-        if not self._holds_any(self.config.backends[route.backend].scopes_for_tool(route.original)):
+        route = self.catalog.tool_routes.get(public)
+        if route is None or not self.client.may_use_tool(self.config.backends[route.backend], route.original):
             return None
         return route
 
@@ -59,10 +69,10 @@ class ClientView:
         return [tool for public, (route, tool) in self.catalog.tools.items() if self.tool(public) is not None]
 
     def prompt(self, public: str) -> Route | None:
-        entry = self.catalog.prompts.get(public)
-        if entry is None or public not in self.client.prompts or not self.can_see_backend(entry[0].backend):
+        route = self.catalog.prompt_routes.get(public)
+        if route is None or not self.client.may_use_prompt(self.config.backends[route.backend], route.original):
             return None
-        return entry[0]
+        return route
 
     def prompts(self) -> list[types.Prompt]:
         return [prompt for public, (route, prompt) in self.catalog.prompts.items() if self.prompt(public) is not None]
@@ -80,13 +90,22 @@ class ClientView:
         return [t for b, items in self.catalog.resource_templates.items() if self.can_see_backend(b) for t in items]
 
     def instructions(self) -> str:
-        """Gateway preamble plus one labelled section per visible backend, within the size limit."""
-        parts = [PREAMBLE]
-        for backend in self.config.backends:
-            text = self.catalog.instructions.get(backend)
-            if text and self.can_see_backend(backend):
-                parts.append(f"## Backend: {backend}\n\n{text.strip()}")
-        combined = "\n\n".join(parts)
+        """Gateway preamble, notices, then one labelled section per visible backend, within the size limit.
+
+        A backend that is not active has its notice in place of its section, which
+        could hold data that looks current. Notices come first, so the limit never
+        cuts them, in the order of the configuration.
+        """
+        notices, sections = [], []
+        for name, backend in self.config.backends.items():
+            if self.catalog.states[name] is not State.ACTIVE:
+                if self.client.reaches(backend):
+                    notices.append(_section(name, backend.notice))
+                continue
+            text = self.catalog.instructions.get(name)
+            if text and self.can_see_backend(name):
+                sections.append(_section(name, text))
+        combined = "\n\n".join([PREAMBLE, *notices, *sections])
         limit = self.config.instructions_limit
         if len(combined) > limit:
             combined = combined[: limit - len(TRUNCATION_MARKER)].rstrip() + TRUNCATION_MARKER

@@ -27,10 +27,32 @@ tools = [
 ]
 # Prompts are listed only when the backend exposes them.
 prompts = []
+# URI schemes of its resources, or [] when it has none. A resource with any other
+# scheme is left out, and /health/services answers 503 until it is declared.
+resource_schemes = ["notes"]
+
+# What clients see while this backend is down (ADR 011). `tool` is a read tool, by its
+# original name: it stays listed, and every client that can use anything of the
+# backend must be able to use it. `notice` is a fixed text, the same for every client.
+# It takes the place of the backend's instructions and goes with every failed call,
+# also when a single read failed, so it must not claim more than that. It
+# names the tool by its public name and never invites the model to repeat a write.
+#
+# Order matters: with more than one backend down, the notices follow the order of the
+# backends in this file. Put the backend with the most important notice first, because
+# some clients cut long instructions.
+[backends.training.unavailable]
+tool = "training_constraints"
+notice = """
+The training data is unavailable or did not answer. Do not assume that there is no \
+restriction: say that you could not check. Call training_constraints the next time \
+training comes up in the conversation, not again in this same answer. This notice stops \
+being valid when training_constraints answers without an error, but a notice inside \
+that answer still holds. It never means that a change should be sent again."""
 
 # The real training backend also has write tools, which the fictional one does not
-# offer, so they stay commented out here: startup refuses a configured tool that the
-# backend lacks. They need per-tool lists, or they would inherit the read scope above
+# offer, so they stay commented out here: a backend that lacks a configured tool is
+# isolated, with only its notice tool listed (ADR 011). They need per-tool lists, or they would inherit the read scope above
 # (ADR 007). Its ADR 0013 (notes) and ADR 0014 (routines in Hevy) define them. To use
 # them, add "training:hevy:read" and "training:hevy:write" to `scopes`, the names to
 # `tools`, this table, and the scopes and public names to the client.
@@ -51,7 +73,7 @@ prompts = []
 # the internal service, the same kind of address as the training backend.
 # Remove this table, [backends.financas] and the brain_* and financas_* names
 # and scopes in [clients.claude] to run locally against
-# examples/fictional_backend only: startup contacts every backend.
+# examples/fictional_backend only: otherwise both stay listed as down.
 [backends.brain]
 url = "http://brain.internal.example.invalid:8000/mcp"
 prefix = "brain"
@@ -75,6 +97,16 @@ timeout_seconds = 60
 # name already starts with it (ADR 004). This example exposes only the read tools.
 tools = ["search", "read_entry", "open_items"]
 prompts = []
+resource_schemes = []
+
+[backends.brain.unavailable]
+tool = "open_items"
+notice = """
+The knowledge base is unavailable or did not answer. Do not assume that nothing is \
+recorded: say that you could not check. Call brain_open_items the next time the subject \
+comes up in the conversation, not again in this same answer. This notice stops being \
+valid when brain_open_items answers without an error, but a notice inside that answer \
+still holds. It never means that a change should be sent again."""
 
 # The backend also has write tools, when it runs with --writable (its ADR 021). To
 # expose them, add the original names to `tools` together with this table: without
@@ -106,6 +138,16 @@ timeout_seconds = 30
 # explicit yes in the conversation (the backend's instructions say so).
 tools = ["pending_review", "confirm_capture", "discard_capture"]
 prompts = []
+resource_schemes = []
+
+[backends.financas.unavailable]
+tool = "pending_review"
+notice = """
+The review queue is unavailable or did not answer. Do not assume that nothing is pending: \
+say that you could not check. Call financas_pending_review the next time the subject comes \
+up in the conversation, not again in this same answer. This notice stops being valid when \
+financas_pending_review answers without an error, but a notice inside that answer still \
+holds. It never means that a change should be sent again."""
 
 [backends.financas.tool_scopes]
 confirm_capture = ["financas:write"]

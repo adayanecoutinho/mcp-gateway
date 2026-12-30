@@ -48,7 +48,7 @@ uv run mcp-gateway --config examples/gateway.local.toml --insecure-dev-no-auth -
 
 The MCP endpoint is `http://127.0.0.1:8080/mcp`. The [demo](docs/demo.md) shows what to call and what comes back.
 
-The gateway contacts every configured backend at start, and does not listen until all of them answer. It also refuses to start without a mode, with a non-loopback `--host` in development mode, on a public-name collision, on a resource URI scheme used by two backends, with a missing or short backend key, or with a configured tool the backend does not offer.
+The gateway asks every configured backend for its lists at start, for up to 10 seconds, and then listens, even if one of them is down. A backend that does not answer, or that does not fit the configuration, keeps one tool listed, with a notice that says it is unavailable, and comes back without a restart ([ADR 011](docs/adr/011-running-with-a-backend-down.md)). The gateway refuses to start without a mode, with a non-loopback `--host` in development mode, on a public-name collision, on a resource URI scheme declared by two backends, without a notice for each backend, or with a missing or short backend key.
 
 ## Modes
 

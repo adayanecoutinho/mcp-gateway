@@ -49,6 +49,11 @@ default_tool_scopes = ["financas:read"]
 timeout_seconds = {timeout}
 tools = ["pending_review", "confirm_capture", "discard_capture"]
 prompts = []
+resource_schemes = []
+
+[backends.financas.unavailable]
+tool = "pending_review"
+notice = "The fictional review is unavailable or did not answer. Do not assume that nothing is pending."
 
 [backends.financas.tool_scopes]
 confirm_capture = ["financas:write"]

@@ -7,11 +7,16 @@ Each tool is allowed by an any-of list of that backend's scopes (ADR 007).
 `tool_scope` is the legacy form: one scope for every tool. `default_tool_scopes`
 is that list for tools not named under `tool_scopes`. Keys there are original
 backend tool names, the same strings as `tools`, not public names.
+
+Each backend also declares its resource URI schemes and what the gateway shows
+while the backend is down: a notice, and the read tool that stays listed
+(ADR 011). The file is checked in full before any backend is contacted.
 """
 
 from __future__ import annotations
 
 import os
+import re
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -22,6 +27,7 @@ from .naming import default_public_name, find_collisions, validate_public_name
 DEFAULT_INSTRUCTIONS_LIMIT = 8000
 DEFAULT_BACKEND_TIMEOUT_SECONDS = 60.0
 MIN_KEY_BYTES = 32
+_URI_SCHEME = re.compile(r"[a-z][a-z0-9+.-]*")
 
 
 class ConfigError(Exception):
@@ -39,6 +45,11 @@ class BackendConfig:
     default_tool_scopes: tuple[str, ...]
     # Original backend tool name -> public name (ADR 004).
     tools: dict[str, str]
+    # URI schemes of its resources. A resource with another scheme is left out (ADR 011).
+    resource_schemes: tuple[str, ...]
+    # While the backend is down: the tool that stays listed (original name) and the text shown.
+    notice_tool: str
+    notice: str
     # Set when the file used the legacy single `tool_scope`; otherwise None.
     tool_scope: str | None = None
     # Original backend tool name -> any-of scopes. Absent tools use the default.
@@ -69,6 +80,25 @@ class ClientConfig:
     scopes: frozenset[str]
     tools: frozenset[str]
     prompts: frozenset[str] = frozenset()
+
+    def _holds_any(self, required: tuple[str, ...]) -> bool:
+        return bool(set(required) & self.scopes)
+
+    def may_use_tool(self, backend: BackendConfig, original: str) -> bool:
+        return backend.tools[original] in self.tools and self._holds_any(backend.scopes_for_tool(original))
+
+    def may_use_default(self, backend: BackendConfig) -> bool:
+        """Resources, prompts and instructions: one scope of the backend default."""
+        return self._holds_any(backend.default_tool_scopes)
+
+    def may_use_prompt(self, backend: BackendConfig, original: str) -> bool:
+        return backend.prompts[original] in self.prompts and self.may_use_default(backend)
+
+    def reaches(self, backend: BackendConfig) -> bool:
+        """Whether the client can use anything of this backend: a tool, a prompt or its resources."""
+        return (any(self.may_use_tool(backend, name) for name in backend.tools)
+                or any(self.may_use_prompt(backend, name) for name in backend.prompts)
+                or (bool(backend.resource_schemes) and self.may_use_default(backend)))
 
 
 @dataclass(frozen=True)
@@ -164,6 +194,37 @@ def _tool_policy(
     return legacy, default, per_tool
 
 
+def _resource_schemes(table: dict, where: str) -> tuple[str, ...]:
+    if "resource_schemes" not in table:
+        raise ConfigError(f"{where}: 'resource_schemes' is required: the URI schemes of its resources, or [] "
+                          "when it has none")
+    schemes = [scheme.lower() for scheme in _str_list(table, "resource_schemes", where)]
+    if len(set(schemes)) != len(schemes):
+        raise ConfigError(f"{where}: 'resource_schemes' has duplicates")
+    for scheme in schemes:
+        if not _URI_SCHEME.fullmatch(scheme):
+            raise ConfigError(f"{where}: 'resource_schemes' takes a scheme without '://', not '{scheme}'")
+    return tuple(schemes)
+
+
+def _notice(name: str, table: dict, tools: dict[str, str], default: tuple[str, ...],
+            per_tool: dict[str, tuple[str, ...]], where: str) -> tuple[str, str]:
+    """The read tool that stays listed while the backend is down, and the text shown."""
+    where = f"{where}.unavailable"
+    notice = table.get("unavailable")
+    if not isinstance(notice, dict):
+        raise ConfigError(f"[{where}] is required, with 'tool' and 'notice': what clients see while '{name}' is down")
+    tool = _str(notice, "tool", where)
+    if tool not in tools:
+        raise ConfigError(f"{where}: 'tool' names '{tool}', which is not in 'tools'")
+    if any(scope.endswith(":write") for scope in per_tool.get(tool, default)):
+        raise ConfigError(f"{where}: 'tool' must be a read tool, and '{tool}' accepts a write scope")
+    text = _str(notice, "notice", where).strip()
+    if not text:
+        raise ConfigError(f"{where}: 'notice' must not be blank")
+    return tool, text
+
+
 def _backend(name: str, table: dict) -> BackendConfig:
     where = f"backends.{name}"
     if not isinstance(table, dict):
@@ -172,6 +233,7 @@ def _backend(name: str, table: dict) -> BackendConfig:
     scopes = _str_list(table, "scopes", where)
     tools = _name_map(table, "tools", "public_names", prefix, where)
     legacy, default, per_tool = _tool_policy(table, scopes, tools, where)
+    notice_tool, notice = _notice(name, table, tools, default, per_tool, where)
     timeout = table.get("timeout_seconds", DEFAULT_BACKEND_TIMEOUT_SECONDS)
     if not isinstance(timeout, (int, float)) or not 0 < timeout <= 200:
         raise ConfigError(f"{where}: 'timeout_seconds' must be a number in (0, 200]")
@@ -183,6 +245,9 @@ def _backend(name: str, table: dict) -> BackendConfig:
         scopes=tuple(scopes),
         default_tool_scopes=default,
         tools=tools,
+        resource_schemes=_resource_schemes(table, where),
+        notice_tool=notice_tool,
+        notice=notice,
         tool_scope=legacy,
         tool_scopes=per_tool,
         prompts=_name_map(table, "prompts", "public_prompt_names", prefix, where),
@@ -197,6 +262,31 @@ def _check_scope_vocabulary(backends: dict[str, BackendConfig]) -> None:
             if scope in owner:
                 raise ConfigError(f"scope '{scope}' is declared by two backends: {owner[scope]}, {backend.name}")
             owner[scope] = backend.name
+
+
+def _check_resource_schemes(backends: dict[str, BackendConfig]) -> None:
+    owner: dict[str, str] = {}
+    for backend in backends.values():
+        for scheme in backend.resource_schemes:
+            if scheme in owner:
+                raise ConfigError(f"resource URI scheme '{scheme}' is declared by two backends: "
+                                  f"{owner[scheme]}, {backend.name}")
+            owner[scheme] = backend.name
+
+
+def _check_notices(config: GatewayConfig) -> None:
+    """Nobody loses a backend without a notice (ADR 011)."""
+    from .policy import notices_length  # policy imports this module
+
+    if notices_length(config) > config.instructions_limit:
+        raise ConfigError("gateway: the notices of all backends together do not fit in 'instructions_limit'; "
+                          "shorten them or raise the limit")
+    for client in config.clients.values():
+        for backend in config.backends.values():
+            if client.reaches(backend) and not client.may_use_tool(backend, backend.notice_tool):
+                raise ConfigError(f"clients.{client.client_id}: it can use backend '{backend.name}', so it also needs "
+                                  f"'{backend.tools[backend.notice_tool]}' in 'tools' and a scope for it: that tool "
+                                  "carries the notice while the backend is down")
 
 
 def _check_public_names(backends: dict[str, BackendConfig]) -> None:
@@ -250,11 +340,14 @@ def parse_config(data: dict) -> GatewayConfig:
     backends = {name: _backend(name, table) for name, table in raw_backends.items()}
     _check_scope_vocabulary(backends)
     _check_public_names(backends)
+    _check_resource_schemes(backends)
     raw_clients = data.get("clients")
     if not isinstance(raw_clients, dict) or not raw_clients:
         raise ConfigError("at least one [clients.<id>] table is required")
     clients = {cid: _client(cid, table, backends) for cid, table in raw_clients.items()}
-    return GatewayConfig(backends=backends, clients=clients, instructions_limit=limit)
+    config = GatewayConfig(backends=backends, clients=clients, instructions_limit=limit)
+    _check_notices(config)
+    return config
 
 
 def load_config(path: str | Path) -> GatewayConfig:

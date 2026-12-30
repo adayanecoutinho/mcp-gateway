@@ -19,19 +19,23 @@ import sys
 import threading
 import traceback
 import warnings
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import TextIO
 
 LOGGER_NAME = "mcp_gateway"
 MAX_FRAMES = 30
 MAX_ERRORS = 10
 MAX_GROUP_MEMBERS = 1000
 
+UNCLASSIFIED = "an error that could not be classified"
+
 _logger = logging.getLogger(LOGGER_NAME)
 _call: ContextVar[tuple[str, str] | None] = ContextVar("mcp_gateway_backend_call", default=None)
+_quiet: ContextVar[bool] = ContextVar("mcp_gateway_quiet", default=False)
 
 
 @contextmanager
@@ -42,6 +46,16 @@ def backend_call(backend: str, request_id: str) -> Iterator[None]:
         yield
     finally:
         _call.reset(token)
+
+
+@contextmanager
+def quiet() -> Iterator[None]:
+    """Lines about a backend are dropped inside, also the SDK's, and only for this task and its children."""
+    token = _quiet.set(True)
+    try:
+        yield
+    finally:
+        _quiet.reset(token)
 
 
 def type_name(exc: BaseException) -> str:
@@ -71,6 +85,15 @@ def error_types(exc: BaseException) -> str:
     return ",".join([*names, "...cut"] if cut else names)
 
 
+def only_code(exc: BaseException, kind: type[BaseException]) -> int | None:
+    """The numeric `code` of `exc`, or of its group, when every error in it is a `kind` with that code."""
+    members, cut = _members(exc)
+    leaves = [member for member in members if not isinstance(member, BaseExceptionGroup)]
+    codes = {leaf.code if isinstance(leaf, kind) else None for leaf in leaves}
+    code = codes.pop() if len(codes) == 1 and not cut else None
+    return code if isinstance(code, int) else None
+
+
 def raised_by_gateway(exc: BaseException) -> bool:
     """Whether the gateway's own code raised `exc`, directly or in a standard library call.
 
@@ -88,6 +111,24 @@ def raised_by_gateway(exc: BaseException) -> bool:
         if origin == __package__:
             return True
     return False
+
+
+def place(exc: BaseException) -> str:
+    """The last step in the gateway's own code that `exc` went through, as module.function:line."""
+    for member in reversed(_members(exc)[0]):
+        steps = [f"{module}.{frame.f_code.co_name}:{line}" for frame, line in traceback.walk_tb(member.__traceback__)
+                 if (module := str(frame.f_globals.get("__name__"))).partition(".")[0] == __package__]
+        if steps:
+            return steps[-1]
+    return "unknown"
+
+
+def cause(exc: BaseException) -> str:
+    """The types of an error of the gateway and its place. It never fails, because it runs while an error is handled."""
+    try:
+        return f"{error_types(exc)} at {place(exc)}"
+    except Exception:  # noqa: BLE001 - the state of a backend must not depend on this text
+        return UNCLASSIFIED
 
 
 def _describe(exc: BaseException) -> Iterator[str]:
@@ -160,6 +201,9 @@ class _StderrHandler(logging.StreamHandler):
     """A line that cannot be built or written is lost, and the caller goes on."""
 
     def emit(self, record: logging.LogRecord) -> None:
+        # An error outside any backend call, such as one in a finalizer, is never dropped.
+        if _quiet.get() and not (record.name == LOGGER_NAME and getattr(record, "backend_call", None) is None):
+            return
         try:
             super().emit(record)
         except RecursionError:  # the one error that logging gives back to the caller
@@ -167,10 +211,22 @@ class _StderrHandler(logging.StreamHandler):
 
     def handleError(self, record: logging.LogRecord) -> None:  # noqa: N802 - the name logging calls
         """The default prints the record's message and arguments; this prints neither."""
-        try:
-            self.stream.write("mcp-gateway: a log line could not be written\n")
-        except Exception:  # noqa: BLE001, S110 - stderr is gone, so nothing can be reported
-            pass
+        _line_lost(self.stream)
+
+
+def _line_lost(stream: TextIO) -> None:
+    try:
+        stream.write("mcp-gateway: a log line could not be written\n")
+    except Exception:  # noqa: BLE001, S110 - stderr is gone, so nothing can be reported
+        pass
+
+
+def attempt(report: Callable[..., None], *args: object, **kwargs: object) -> None:
+    """Call one of the functions below. An error in it loses the line and changes nothing for the caller."""
+    try:
+        report(*args, **kwargs)
+    except Exception:  # noqa: BLE001 - the answer and the checks go on without the line
+        _line_lost(sys.stderr)
 
 
 def _log(level: int, text: str, *, exc: BaseException | None = None, **extra: object) -> None:
@@ -180,6 +236,20 @@ def _log(level: int, text: str, *, exc: BaseException | None = None, **extra: ob
 def backend_failed(backend: str, request_id: str, exc: BaseException, status: int | None = None) -> None:
     """One line for a failed backend call: backend, request, HTTP status if it answered, type of error."""
     _log(logging.WARNING, "backend call failed", backend_call=(backend, request_id), status=status, failure=exc)
+
+
+def check_failed(backend: str, request_id: str, reason: str) -> None:
+    """The first failed check of an active backend that did answer. `reason` follows the rule of `backend_state`."""
+    _log(logging.WARNING, f"backend check failed: {reason}", backend_call=(backend, request_id))
+
+
+def backend_state(backend: str, request_id: str, state: str, reason: str | None, status: int | None = None) -> None:
+    """One line when a backend changes state, or when the reason changes.
+
+    `reason` is a text of the gateway: it may name types, code and configured names, never what a backend sent.
+    """
+    text = f"backend is {state}" + (f": {reason}" if reason else "")
+    _log(logging.WARNING, text, backend_call=(backend, request_id), status=status)
 
 
 def unexpected_error(exc: BaseException | None, *, backend: str | None = None,

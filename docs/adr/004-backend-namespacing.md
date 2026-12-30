@@ -1,6 +1,6 @@
 # 004. Backend namespacing: public names, routed resources, merged instructions
 
-- **Status:** Accepted
+- **Status:** Accepted, changed by [ADR 011](011-running-with-a-backend-down.md) in two points: the lists are read more than once, and a URI scheme clash no longer stops the start
 - **Date:** 2026-12-09
 
 ## Context

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import hmac
+from collections.abc import Callable
 
 from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.auth.provider import ProviderTokenVerifier
@@ -98,7 +99,8 @@ class TokenViews:
     client id.
     """
 
-    def __init__(self, provider: GatewayOAuthProvider, config: GatewayConfig, catalog: Catalog) -> None:
+    def __init__(self, provider: GatewayOAuthProvider, config: GatewayConfig,
+                 catalog: Callable[[], Catalog]) -> None:
         self.provider = provider
         self.config = config
         self.catalog = catalog
@@ -113,7 +115,7 @@ class TokenViews:
         profile = self.config.clients[row.profile]
         scopes = frozenset(token.scopes) & frozenset(row.max_scopes) & profile.scopes
         client = dataclasses.replace(profile, scopes=scopes)
-        return ClientView(client=client, config=self.config, catalog=self.catalog)
+        return ClientView(client=client, config=self.config, catalog=self.catalog())
 
     def instructions(self) -> str | None:
         try:
