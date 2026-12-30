@@ -17,7 +17,10 @@ from mcp import Client
 from mcp.client.streamable_http import streamable_http_client
 from mcp.shared.exceptions import MCPError
 
-from conftest import DEV_ARGS, config_text, new_key, run_gateway, start_backend, wait_for_health
+from conftest import (
+    DEV_ARGS, QUICK_CHECKS, assert_only_the_notice, config_text, new_key, run_gateway, start_backend, wait_for_health,
+)
+from faulty_backend import FaultyBackend
 
 pytestmark = pytest.mark.anyio
 
@@ -113,14 +116,17 @@ def test_backend_refuses_requests_without_assertion(stack):
 
 async def test_wrong_key_is_refused_by_backend(tmp_path):
     backend, backend_port = start_backend(tmp_path, new_key())
-    gateway, port = run_gateway(tmp_path, config_text(backend_port), new_key(), *DEV_ARGS)
+    between, key = FaultyBackend(backend_port), new_key()
+    gateway, port = run_gateway(tmp_path, config_text(between.port), key, *DEV_ARGS, times=QUICK_CHECKS)
     try:
-        # Discovery is signed with the wrong key, so the gateway refuses to start.
-        assert gateway.popen.wait(timeout=30) == 1
-        assert "not reachable" in gateway.output()
+        # Discovery is signed with the wrong key, so the gateway starts without this backend.
+        shown = await assert_only_the_notice(gateway, port, between, "isolated",
+                                             "it refused the gateway's key or scopes")
+        assert " status=401" in shown and key not in shown and "bad_signature" not in shown
         assert "identity.bad_signature" in backend.output()
     finally:
         gateway.stop()
+        between.stop()
         backend.stop()
 
 

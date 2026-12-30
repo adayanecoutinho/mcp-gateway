@@ -175,7 +175,7 @@ sequenceDiagram
       G-->>C: result, unchanged
     end
   end
-  Note over C,B: If the backend fails or times out, the client gets a tool error<br/>with a request id and no detail. Unless the tool is read-only,<br/>it says the action may have been done
+  Note over C,B: If the backend fails or times out, the client gets a tool error<br/>with a request id, the backend's name and its fixed notice. Unless the tool is read-only,<br/>it says the action may have been done
 ```
 
 </div>
@@ -188,7 +188,9 @@ sequenceDiagram
 6. The backend checks the assertion and the scope again, runs the tool and answers.
 7. The gateway returns the result unchanged and writes one audit line: client, backend, method, public tool name, outcome, duration, request id. If the tool itself answers with an error, the client sees it, but the outcome in the log is still `ok`.
 
-If the backend fails or times out, the gateway does not repeat the call (the [guarantees](#guarantees) list the exact cases). It does not follow a redirect either: a 3xx answer counts as a failure, because following it would send the call a second time. A tool that its backend declares read-only (`readOnlyHint` is `true`) answers "Backend timeout" or "Backend error". Any other tool, including one without that annotation, may have done its work, so it answers "Não sei se a ação foi concluída. Confira antes de repetir." (it does not know whether the action was completed; check before repeating). Both texts end with the request id, which finds the line in the audit log; the outcome there is `timeout` or `backend_error`. Prompts and resources only read, and keep the short messages.
+If the backend fails or times out, the gateway does not repeat the call (the [guarantees](#guarantees) list the exact cases). It does not follow a redirect either: a 3xx answer counts as a failure, because following it would send the call a second time. A tool that its backend declares read-only (`readOnlyHint` is `true`) answers "Backend timeout" or "Backend error". Any other tool, including one without that annotation, may have done its work, so it answers "Não sei se a ação foi concluída. Confira antes de repetir." (it does not know whether the action was completed; check before repeating). Both texts end with the request id, which finds the line in the audit log; the outcome there is `timeout` or `backend_error`. Prompts and resources only read, and keep the short messages. After the text come the backend's name and its notice, a fixed text of the configuration. The notice is left out only when the backend itself refused the request as invalid, which proves that it is up.
+
+A backend that never answered, or whose key, URL or lists do not fit the configuration, gets no call. Only its notice tool stays listed, and the answer is "Serviço indisponível. Nada foi enviado." (service unavailable; nothing was sent). The gateway keeps checking every backend, and one that comes back is used again without a restart ([ADR 011](docs/adr/011-running-with-a-backend-down.md)).
 
 Lists (`tools/list`, `resources/list`, `prompts/list`) follow the same checks and return only the allowed entries, under their public names. Resources are allowed per backend, not one by one.
 
@@ -272,7 +274,8 @@ The gateway never sees a GitHub password. It keeps codes, tokens and client secr
 - **No content in logs.** Arguments, results, resource URIs, tokens, assertions and backend addresses never reach the gateway's output. This includes what its libraries log and the traceback of an unexpected error: only the error types, the code locations, the backend name, the HTTP status and the request id are printed.
 - **A failed call is not sent again.** After a timeout, a lost connection, an error status, a broken answer or a redirect, the gateway does not repeat the call. It follows no redirect, in a call, in a list or at start. In protocol revision 2026-07-28, two answers make the SDK send the call again: a refusal because the headers do not match the tool's schema (sent once more), and an "input required" answer that carries at most a state and requests nothing (sent again up to 10 times). When such an answer requests real input, such as a question to the user, the gateway has none to give, so the call fails and is not sent again.
 - **Coexistence.** The gateway has its own issuer, resource, token store and clients. A token issued by another service is refused, and the other way around.
-- **No silent collisions.** The gateway refuses to start if two public names or two resource URI schemes collide.
+- **No silent collisions.** The gateway refuses to start if two public names or two declared resource URI schemes collide. A backend that offers the scheme of another one is isolated.
+- **No silent absence.** While a backend is down, a fixed notice takes the place of its instructions, one of its tools stays listed with that notice, and every failed call carries it. The other backends go on. A client that cannot use the backend sees nothing of this.
 
 ## Threats
 
@@ -360,15 +363,16 @@ flowchart TB
 
 ## Not passed through
 
-The gateway does not offer resource subscriptions, sampling, elicitation or `list_changed` notifications from backends. It reads the backends' lists once, at start.
+The gateway does not offer resource subscriptions, sampling, elicitation or `list_changed` notifications from backends. It reads the backends' lists at start and again every minute.
 
 ## Code map
 
 | Module | Component |
 |---|---|
-| `src/mcp_gateway/config.py` | configuration: backends, public names, per-tool scope lists, clients; refuses collisions, unknown scopes and short keys |
+| `src/mcp_gateway/config.py` | configuration: backends, public names, per-tool scope lists, notices, clients; refuses collisions, unknown scopes and short keys |
 | `src/mcp_gateway/naming.py` | public names and the whole-word rewriting of original names |
-| `src/mcp_gateway/catalog.py` | router: public names and URI schemes to backends, read once at start |
+| `src/mcp_gateway/catalog.py` | router: public names and URI schemes to backends, in one object that never changes |
+| `src/mcp_gateway/services.py` | checks of the backends, their states, `/health/services`, and the new catalog after each good check |
 | `src/mcp_gateway/policy.py` | policy: what one client may list and call; composed instructions |
 | `src/mcp_gateway/backend.py` | backend client: stateless MCP requests, each one signed |
 | `src/mcp_gateway/assertion.py` | the `X-Gateway-Assertion` format |

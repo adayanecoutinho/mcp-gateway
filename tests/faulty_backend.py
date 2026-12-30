@@ -60,12 +60,14 @@ class FaultyBackend:
     def sent(self, method: str) -> list[Seen]:
         return [seen for seen in self.seen if seen.method == method]
 
-    def forward(self, body: bytes, headers: dict[str, str]) -> tuple[int, str, bytes]:
+    def forward(self, path: str, body: bytes, headers: dict[str, str]) -> tuple[int, dict[str, str], bytes]:
+        path = "/mcp" if path == "/moved" else path  # a redirect that was followed would work
         connection = http.client.HTTPConnection("127.0.0.1", self.backend_port, timeout=20)
         try:
-            connection.request("POST", "/mcp", body, headers)
+            connection.request("POST", path, body, headers)
             response = connection.getresponse()
-            return response.status, response.headers.get("Content-Type", ""), response.read()
+            kept = {name: response.headers[name] for name in ("Content-Type", "Location") if name in response.headers}
+            return response.status, kept, response.read()
         finally:
             connection.close()
 
@@ -105,7 +107,7 @@ class FaultyBackend:
                     fault = None
                 if fault:
                     if fault.after_backend:
-                        owner.forward(body, headers)
+                        owner.forward(self.path, body, headers)
                     if fault.together:
                         fault.together.wait(20)
                     if fault.drop:
@@ -117,13 +119,13 @@ class FaultyBackend:
                 if owner.legacy and method == "server/discover":
                     self.answer(404, {}, b"")
                     return
-                status, content_type, answer = owner.forward(body, headers)
-                if method == "tools/list" and content_type.startswith("application/json"):
+                status, kept, answer = owner.forward(self.path, body, headers)
+                if method == "tools/list" and kept.get("Content-Type", "").startswith("application/json"):
                     listed = json.loads(answer)
                     for tool in listed.get("result", {}).get("tools", []):
                         if tool["name"] == READ_ONLY:
                             tool["annotations"] = {"readOnlyHint": True}
                     answer = json.dumps(listed).encode()
-                self.answer(status, {"Content-Type": content_type} if content_type else {}, answer)
+                self.answer(status, kept, answer)
 
         return Handler

@@ -17,6 +17,7 @@ import httpx2
 import mcp_types as types
 from mcp.client.client import Client
 from mcp.client.streamable_http import streamable_http_client
+from mcp.shared.exceptions import MCPError
 from mcp_types.version import MODERN_PROTOCOL_VERSIONS
 
 from . import assertion, safe_logging
@@ -25,6 +26,8 @@ from .config import BackendConfig
 MODERN_PROTOCOL = "2026-07-28"
 GATEWAY_SUBJECT = "mcp-gateway"
 MAX_LIST_PAGES = 50
+# A whole discovery: the gateway asks often, and at start a port waits for it (ADR 011).
+DISCOVERY_SECONDS = 10.0
 
 T = TypeVar("T")
 
@@ -43,16 +46,21 @@ def call_mode(negotiated: str | None) -> str:
     return "legacy"
 
 
-class BackendTimeout(Exception):
+class BackendError(Exception):
+    """A call that failed. The attributes hold what may be logged or decided on, never a message."""
+
+    by_gateway = False  # True when the gateway's own code raised the error behind it
+    status: int | None = None  # HTTP status of the last request, if it was answered
+    code: int | None = None  # JSON-RPC error code, when that is the only error
+    cause = ""  # the types behind the error and, for a gateway error, its place in the code
+
+
+class BackendTimeout(BackendError):
     """The backend did not answer within its timeout."""
 
-    by_gateway = False  # True when the gateway's own code raised the error behind it
 
-
-class BackendFailure(Exception):
+class BackendFailure(BackendError):
     """The backend answered with an error, or could not be reached."""
-
-    by_gateway = False  # True when the gateway's own code raised the error behind it
 
 
 class BackendRedirect(BackendFailure):
@@ -110,13 +118,14 @@ class AssertionAuth(httpx2.Auth):
 
 @dataclass
 class BackendSnapshot:
-    """What a backend offered when the gateway started."""
+    """What a backend offered in one complete discovery."""
 
     instructions: str | None = None
     tools: list[types.Tool] = field(default_factory=list)
     resources: list[types.Resource] = field(default_factory=list)
     resource_templates: list[types.ResourceTemplate] = field(default_factory=list)
     prompts: list[types.Prompt] = field(default_factory=list)
+    version: str | None = None  # the protocol version it negotiated
 
 
 class BackendClient:
@@ -132,12 +141,15 @@ class BackendClient:
         subject: str,
         scopes: Iterable[str],
         request_id: str,
+        version: str | None = None,
         discover: bool = False,
     ) -> T:
         auth = AssertionAuth(
             self._key, audience=self.config.name, subject=subject, scopes=scopes, request_id=request_id
         )
         timeout = self.config.timeout_seconds
+        if discover:
+            timeout = min(timeout, DISCOVERY_SECONDS)
         error: Exception | None = None
         failure: BackendFailure | BackendTimeout
         with safe_logging.backend_call(self.config.name, request_id):
@@ -152,7 +164,7 @@ class BackendClient:
                         transport = streamable_http_client(
                             self.config.url, http_client=http, terminate_on_close=False
                         )
-                        mode = "auto" if discover else call_mode(self.negotiated_version)
+                        mode = "auto" if discover else call_mode(version or self.negotiated_version)
                         async with Client(transport, mode=mode, cache=None) as client:
                             result = await op(client)
                 if not auth.redirected:
@@ -167,7 +179,12 @@ class BackendClient:
             # The caller gets the same class either way: only the log and the start-up
             # message tell a gateway error from a backend failure.
             failure.by_gateway = error is not None and safe_logging.raised_by_gateway(error)
+            failure.status = auth.status
+            if error is not None:
+                failure.cause = safe_logging.error_types(error)
+                failure.code = safe_logging.only_code(error, MCPError)
             if failure.by_gateway:
+                failure.cause += f" at {safe_logging.place(error)}"
                 safe_logging.unexpected_error(error, backend=self.config.name, request_id=request_id)
             if auth.redirected or not failure.by_gateway:
                 cause = failure if isinstance(failure, (BackendRedirect, BackendTimeout)) else error
@@ -175,12 +192,11 @@ class BackendClient:
         raise failure
 
     async def discover(self, request_id: str) -> BackendSnapshot:
-        """Read instructions and lists once, at gateway start."""
+        """Read instructions and lists, at gateway start and from time to time after it."""
         scopes = self.config.discovery_scopes()
 
         async def op(client: Client) -> BackendSnapshot:
-            self.negotiated_version = client.protocol_version
-            snapshot = BackendSnapshot(instructions=client.instructions)
+            snapshot = BackendSnapshot(instructions=client.instructions, version=client.protocol_version)
             caps = client.server_capabilities
             if caps.tools is not None:
                 snapshot.tools = await _all_pages(client.list_tools, "tools")
@@ -193,29 +209,32 @@ class BackendClient:
                 snapshot.prompts = await _all_pages(client.list_prompts, "prompts")
             return snapshot
 
-        return await self._with_client(
+        snapshot = await self._with_client(
             op, subject=GATEWAY_SUBJECT, scopes=scopes, request_id=request_id, discover=True
         )
+        # Only a complete discovery sets it: a backend that is starting can look like an older one.
+        self.negotiated_version = snapshot.version
+        return snapshot
 
     async def call_tool(self, name: str, arguments: dict[str, Any] | None, *, subject: str,
-                        scopes: Iterable[str], request_id: str) -> types.CallToolResult:
+                        scopes: Iterable[str], request_id: str, version: str | None = None) -> types.CallToolResult:
         return await self._with_client(
             lambda client: client.call_tool(name, arguments),
-            subject=subject, scopes=scopes, request_id=request_id,
+            subject=subject, scopes=scopes, request_id=request_id, version=version,
         )
 
     async def read_resource(self, uri: str, *, subject: str, scopes: Iterable[str],
-                            request_id: str) -> types.ReadResourceResult:
+                            request_id: str, version: str | None = None) -> types.ReadResourceResult:
         return await self._with_client(
             lambda client: client.read_resource(uri, cache_mode="bypass"),
-            subject=subject, scopes=scopes, request_id=request_id,
+            subject=subject, scopes=scopes, request_id=request_id, version=version,
         )
 
     async def get_prompt(self, name: str, arguments: dict[str, str] | None, *, subject: str,
-                         scopes: Iterable[str], request_id: str) -> types.GetPromptResult:
+                         scopes: Iterable[str], request_id: str, version: str | None = None) -> types.GetPromptResult:
         return await self._with_client(
             lambda client: client.get_prompt(name, arguments),
-            subject=subject, scopes=scopes, request_id=request_id,
+            subject=subject, scopes=scopes, request_id=request_id, version=version,
         )
 
 

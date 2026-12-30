@@ -24,22 +24,21 @@ import argparse
 import ipaddress
 import os
 import sys
-import uuid
 from dataclasses import dataclass, field
 from typing import Any
 
 import anyio
+from starlette.routing import Route
 
 from . import audit, safe_logging
-from .backend import BackendClient, BackendFailure, BackendRedirect, BackendTimeout
-from .catalog import CatalogError, build_catalog
+from .backend import BackendClient
 from .config import ConfigError, GatewayConfig, load_backend_keys, load_config
 from .policy import ClientView
 from .private import PrivateBearerMiddleware, load_private_token
 from .server import build_app, build_server
+from .services import Services
 
 EXIT_REFUSED = 2
-EXIT_BACKEND = 1
 DEV_FLAG = "--insecure-dev-no-auth"
 PRIVATE_FLAG = "--private-no-auth"
 
@@ -58,9 +57,7 @@ NO_MODE_REFUSAL = (
 
 
 class StartupRefused(Exception):
-    def __init__(self, message: str, code: int = EXIT_REFUSED):
-        super().__init__(message)
-        self.code = code
+    code = EXIT_REFUSED
 
 
 def is_loopback(host: str) -> bool:
@@ -166,7 +163,10 @@ def check_mode(args: argparse.Namespace, config: GatewayConfig, environ: dict[st
 
 
 async def prepare(args: argparse.Namespace, *, github=None):
-    """Load, check and discover. Every refusal happens before a port is opened."""
+    """Load, check and discover. Every refusal happens before a port is opened, and before any backend is asked.
+
+    A backend that does not answer, or does not fit the configuration, refuses nothing (ADR 011).
+    """
     try:
         config = load_config(args.config)
     except ConfigError as exc:
@@ -177,42 +177,28 @@ async def prepare(args: argparse.Namespace, *, github=None):
     except ConfigError as exc:
         raise StartupRefused(f"refusing to start: {exc}") from None
     backends = {name: BackendClient(backend, keys[name]) for name, backend in config.backends.items()}
-    snapshots = {}
-    for name, client in backends.items():
-        try:
-            snapshots[name] = await client.discover(uuid.uuid4().hex)
-        except (BackendFailure, BackendTimeout) as exc:
-            reasons = []
-            if isinstance(exc, BackendRedirect):
-                reasons.append(f"backend '{name}' cannot be used: its configured URL answers with a redirect. "
-                               "Configure the URL that answers directly")
-            if exc.by_gateway:
-                reasons.append(f"the gateway failed while reading backend '{name}': the error is in the gateway, "
-                               "and the log shows where")
-            if not reasons:
-                reasons.append(f"backend '{name}' is not reachable: {type(exc).__name__}")
-            raise StartupRefused(". Also, ".join(reasons), EXIT_BACKEND) from None
-    try:
-        catalog = build_catalog(config, snapshots)
-    except CatalogError as exc:
-        raise StartupRefused(f"refusing to start: {exc.public}") from None
+    services = Services(config, backends)
+    await services.start()
+    services_route = Route("/health/services", services.health, methods=["GET"])
 
     if mode.name == MODE_OAUTH:
         from .auth.app import TokenViews, app_auth_kwargs, build_provider, extra_routes, wrap_app
 
         provider = build_provider(mode.auth, config, github)
-        views = TokenViews(provider, config, catalog)
-        server = build_server(views, backends, views.instructions)
+        views = TokenViews(provider, config, lambda: services.catalog)
+        server = build_server(views, backends, views.instructions, services.lifespan)
         app = build_app(server, host=args.host, port=args.port, allowed_hosts=mode.allowed_hosts,
                         allowed_origins=mode.allowed_origins, auth_kwargs=app_auth_kwargs(mode.auth, provider),
-                        extra_routes=extra_routes(mode.auth, provider))
+                        extra_routes=[services_route, *extra_routes(mode.auth, provider)])
         mode.provider, mode.starlette = provider, app
         return wrap_app(app, provider), mode
 
-    view = ClientView(client=config.clients[mode.client_id], config=config, catalog=catalog)
-    server = build_server(lambda ctx: view, backends, view.instructions())
+    def view(_ctx: Any = None) -> ClientView:
+        return ClientView(client=config.clients[mode.client_id], config=config, catalog=services.catalog)
+
+    server = build_server(view, backends, lambda: view().instructions(), services.lifespan)
     app = build_app(server, host=args.host, port=args.port, allowed_hosts=mode.allowed_hosts,
-                    allowed_origins=mode.allowed_origins)
+                    allowed_origins=mode.allowed_origins, extra_routes=[services_route])
     mode.starlette = app
     if mode.name == MODE_PRIVATE:
         return PrivateBearerMiddleware(app, mode.private_token), mode

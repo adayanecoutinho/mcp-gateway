@@ -46,3 +46,11 @@ The audit line never held content, but the rest of the output could. When a back
 - **Rejected: silencing the loggers that leak.** The list changes with each library version, and an operator would no longer see the failure.
 - **Rejected: removing the content from the messages.** Many arrive as finished text, so the fixed part and the content cannot be told apart.
 - **Cost.** A message that was useful and harmless is also gone. Its code location says which one it was.
+
+## Amendment: checks of a backend that keeps failing (2026-12-30)
+
+[ADR 011](011-running-with-a-backend-down.md) checks each backend again and again, so one line per failed call would fill the log while a backend is down.
+
+- **Repeated failed checks are quiet.** The first failed check writes its lines as above. After it, one line comes out when the state of the backend changes, or the reason: `backend is <state>: <reason>`, with the backend, the request id and the HTTP status. The reason is a text of the gateway, with error types and, for an error in the gateway's own code, the place in it. It never has anything a backend sent.
+- **Only checks are quiet.** The failure of a real call has its line, also during a check.
+- **A start is no longer refused because of a backend,** so these lines take the place of the refusal text described above.

@@ -196,6 +196,14 @@ def test_dockerfile_prepares_the_auth_directory_for_an_unprivileged_user():
     assert "HEALTHCHECK" in text and "/health" in text
 
 
+def test_no_container_check_depends_on_the_backends():
+    """Exactly /health: with /health/services a backend that is down would mark the container as unhealthy (ADR 011)."""
+    text = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+    healthcheck = text[text.index("HEALTHCHECK"):text.index("ENTRYPOINT")]
+    assert "urlopen('http://127.0.0.1:8080/health', timeout=3)" in healthcheck
+    assert "/health/services" not in text + EXAMPLE.read_text(encoding="utf-8")
+
+
 def test_example_compose_hardens_the_gateway_containers(compose):
     for name in ("mcp-gateway", "mcp-gateway-private"):
         service = compose["services"][name]

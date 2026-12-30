@@ -316,6 +316,9 @@ BRAIN_TOOLS = ["search", "read_entry", "open_items", "add_entry"]
 PUBLIC_BRAIN = ["brain_search", "brain_read_entry", "brain_open_items", "brain_add_entry"]
 
 
+OTHER_UNAVAILABLE = {"tool": "search", "notice": "The other fictional backend is unavailable."}
+
+
 def brain_table() -> dict:
     """Phase-1 names plus one write tool, so per-tool lists and the default can differ."""
     return {
@@ -331,6 +334,8 @@ def brain_table() -> dict:
             "add_entry": ["brain:training:write", "brain:health:write"],
         },
         "prompts": [],
+        "resource_schemes": ["records"],
+        "unavailable": {"tool": "read_entry", "notice": "The fictional records are unavailable."},
     }
 
 
@@ -472,7 +477,8 @@ def test_backend_without_a_tool_scope_form_is_refused():
 def test_client_without_backend_scope_sees_nothing_of_it():
     data = base_config()
     data["backends"]["other"] = {"url": "http://127.0.0.1:1/mcp", "prefix": "other", "key_env": "K2",
-                                 "scopes": ["other:read"], "tool_scope": "other:read", "tools": ["search"]}
+                                 "scopes": ["other:read"], "tool_scope": "other:read", "tools": ["search"],
+                                 "resource_schemes": ["other"], "unavailable": OTHER_UNAVAILABLE}
     data["clients"]["local-dev"]["tools"].append("other_search")
     config = parse_config(data)
     catalog = build_catalog(config, {
@@ -488,17 +494,18 @@ def test_client_without_backend_scope_sees_nothing_of_it():
     assert v.scopes_for("training") == ["training:read"]
 
 
-def test_resource_scheme_clash_refuses_to_start():
+def test_a_resource_scheme_of_another_backend_is_refused():
     data = base_config()
     data["backends"]["other"] = {"url": "http://127.0.0.1:1/mcp", "prefix": "other", "key_env": "K2",
-                                 "scopes": ["other:read"], "tool_scope": "other:read", "tools": ["search"]}
+                                 "scopes": ["other:read"], "tool_scope": "other:read", "tools": ["search"],
+                                 "resource_schemes": ["other"], "unavailable": OTHER_UNAVAILABLE}
     config = parse_config(data)
     clash = BackendSnapshot(tools=[tool("search")], resources=[types.Resource(name="n", uri="notes://b")])
     with pytest.raises(CatalogError, match="scheme 'notes'"):
         build_catalog(config, {"training": snapshot(), "other": clash})
 
 
-def test_missing_configured_tool_refuses_to_start():
+def test_a_missing_configured_tool_is_refused():
     with pytest.raises(CatalogError, match="does not offer"):
         view(snap=snapshot(tools=[tool("session_summary")]))
 

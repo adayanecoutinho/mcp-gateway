@@ -15,17 +15,15 @@ import sys
 import urllib.error
 import urllib.request
 
-import mcp_types as types
 import pytest
 from mcp import Client
 from mcp.shared.exceptions import MCPError
 
 from conftest import (
-    DEV_ARGS, Proc, base_env, config_text, free_port, new_key, run_gateway, start_backend, wait_for_health,
+    DEV_ARGS, NO_CHECKS, NOTICE, OTHER, QUICK_CHECKS, Proc, assert_only_the_notice, base_env, config_text, free_port,
+    new_key, run_gateway, services_health, start_backend, wait_for_health, wait_until,
 )
 from faulty_backend import Fault, FaultyBackend
-from mcp_gateway.backend import BackendClient, BackendSnapshot
-from mcp_gateway.cli import StartupRefused, parse_args, prepare
 
 pytestmark = pytest.mark.anyio
 
@@ -34,6 +32,8 @@ FILLER = "fictional text " * 20
 WRITE_TOOL, READ_TOOL = "training_exercise_progression", "training_session_summary"
 RESOURCE = "notes://methodology/example-rules.md"
 ARGUMENT = "ZEBRAARGUMENT"
+# What follows the message of every failed call (ADR 011).
+DETAIL = f"\n\nBackend: training\n\n{NOTICE}"
 # Written out, not imported: the owner approved these exact words.
 UNKNOWN_OUTCOME = "Não sei se a ação foi concluída. Confira antes de repetir."
 
@@ -66,19 +66,25 @@ OPERATIONS = {
 }
 
 
-async def run(url: str, operation: str) -> str:
-    """The text the client reads."""
+async def run(url: str, operation: str, *, in_full: bool = False) -> str:
+    """The text the client reads: the first block of a tool result, or with `in_full` all of them."""
     async with Client(url, mode="auto") as client:
         if operation in ("write", "read"):
             arguments = {"exercise": ARGUMENT} if operation == "write" else {}
             result = await client.call_tool(WRITE_TOOL if operation == "write" else READ_TOOL, arguments)
-            return result.content[0].text
+            return "\n\n".join(block.text for block in result.content) if in_full else result.content[0].text
         try:
             if operation == "resource":
                 return (await client.read_resource(RESOURCE)).contents[0].text
             return (await client.get_prompt("training_weekly_review", {"focus": ARGUMENT})).messages[0].content.text
         except MCPError as exc:
             return exc.error.message
+
+
+def request_id_of(text: str) -> str:
+    """The number in the answer of a failed call, which ends with the backend's name and notice."""
+    assert text.endswith(DETAIL)
+    return re.search(r"\(request ([0-9a-f]{32})\)$", text.removesuffix(DETAIL)).group(1)
 
 
 class Gateway:
@@ -117,7 +123,7 @@ def shared(request, tmp_path_factory):
     folder, key = tmp_path_factory.mktemp(request.param), new_key()
     real, real_port = start_backend(folder, key)
     faulty = FaultyBackend(real_port, legacy=request.param == "legacy")
-    proc, port = run_gateway(folder, config_text(faulty.port), key, *DEV_ARGS)
+    proc, port = run_gateway(folder, config_text(faulty.port), key, *DEV_ARGS, times=NO_CHECKS)
     try:
         wait_for_health(port, proc)
         yield Gateway(proc, port, faulty, key)
@@ -143,22 +149,21 @@ def real_backend(tmp_path_factory):
 
 @pytest.fixture
 def startup(tmp_path, real_backend):
-    """Start a gateway against a faulty backend and wait until it refuses."""
+    """Start a gateway against a faulty backend: it starts, with only the notice tool of that backend."""
     real_port, key = real_backend
     faulty = FaultyBackend(real_port)
 
-    def refuse(config: str | None = None) -> tuple[int, str]:
-        proc, _ = run_gateway(tmp_path, config or config_text(faulty.port), key, *DEV_ARGS)
+    async def starts(state: str, reason: str, config: str | None = None) -> str:
+        proc, port = run_gateway(tmp_path, config or config_text(faulty.port), key, *DEV_ARGS, times=QUICK_CHECKS)
         try:
-            code = proc.popen.wait(timeout=30)
+            shown = await assert_only_the_notice(proc, port, faulty, state, reason)
         finally:
             proc.stop()
-        output = final_output(proc)
-        assert_no_content(output, key=key, port=faulty.port)
-        return code, output
+        assert_no_content(shown + final_output(proc), key=key, port=faulty.port)
+        return shown
 
-    refuse.backend, refuse.real_port = faulty, real_port
-    yield refuse
+    starts.backend = faulty
+    yield starts
     faulty.stop()
 
 
@@ -170,12 +175,12 @@ def startup(tmp_path, real_backend):
 async def test_a_bad_answer_is_reported_without_its_content(gateway, fault, operation):
     method, name, expected = OPERATIONS[operation]
     gateway.backend.faults[method] = FAULTS[fault]
-    text = await run(gateway.url, operation)
+    text = await run(gateway.url, operation, in_full=True)
     out, err = gateway.output()
     assert_no_content(out + err, key=gateway.key, port=gateway.backend.port)
     assert text.startswith(expected)
     # Whoever operates the gateway sees the failure: backend, type and the number the client got.
-    request_id = re.search(r"\(request ([0-9a-f]{32})\)$", text).group(1)
+    request_id = request_id_of(text)
     assert re.search(rf"WARNING mcp_gateway backend call failed backend=training request={request_id} status=200 "
                      r"error=mcp\.\S*MCPError$", err, re.M), err
     audited = [json.loads(line) for line in out.splitlines()]
@@ -195,67 +200,109 @@ async def test_the_sdk_line_names_the_backend_and_the_error_type(gateway, fault)
                      r"error=pydantic_core\S*\.ValidationError$", err, re.M), err
 
 
+NOT_READ = r"the check failed with mcp\.\S*MCPError"
+
+
 @pytest.mark.parametrize("fault", [f"{body}-{frame}" for body in BODIES for frame in ("json", "events")])
-def test_a_bad_list_refuses_the_start_without_its_content(startup, fault):
+async def test_a_bad_list_leaves_only_the_notice_without_its_content(startup, fault):
     startup.backend.faults["tools/list"] = FAULTS[fault]
-    code, output = startup()
-    assert code == 1
-    assert "mcp-gateway: backend 'training' is not reachable: BackendFailure" in output
+    shown = await startup("not answering yet", NOT_READ)
     assert re.search(r"backend call failed backend=training request=[0-9a-f]{32} status=200 "
-                     r"error=mcp\.\S*MCPError", output)
+                     r"error=mcp\.\S*MCPError", shown)
 
 
 @pytest.mark.parametrize("frame", ["json", "events"])
 @pytest.mark.parametrize("method", ["server/discover", "resources/list", "resources/templates/list", "prompts/list"])
-def test_other_start_requests_keep_the_content_out(startup, method, frame):
+async def test_other_start_requests_keep_the_content_out(startup, method, frame):
     startup.backend.faults[method] = FAULTS[f"not_mcp-{frame}"]
     if method == "server/discover":
         startup.backend.faults["initialize"] = FAULTS[f"not_mcp-{frame}"]
-    code, output = startup()
-    assert code == 1 and "is not reachable" in output
+    await startup("not answering yet", r"the check failed with \S+")
 
 
-def test_a_list_that_never_ends_is_a_backend_failure(startup):
+async def test_a_list_that_never_ends_is_a_backend_failure(startup):
     """The gateway raises this error itself, but the backend is the cause."""
     body = (b'{"jsonrpc": "2.0", "id": REQUEST_ID, "result": {"resultType": "complete", "ttlMs": 0, '
             b'"cacheScope": "private", "tools": [], "nextCursor": "more"}}')
     startup.backend.faults["tools/list"] = Fault(body=body, headers={"Content-Type": "application/json"})
-    code, output = startup()
-    assert code == 1 and len(startup.backend.sent("tools/list")) == 50
+    shown = await startup("not answering yet", r"the check failed with mcp_gateway\.backend\.BackendFailure")
+    methods = [seen.method for seen in startup.backend.seen]
+    first = methods[:methods.index("server/discover", 1)]  # the requests of the first check
+    assert first.count("tools/list") == 50
     assert re.search(r"WARNING mcp_gateway backend call failed backend=training request=[0-9a-f]{32} status=200 "
-                     r"error=mcp_gateway\.backend\.BackendFailure$", output, re.M), output
-    assert "unexpected gateway error" not in output
-    assert "mcp-gateway: backend 'training' is not reachable: BackendFailure" in output
+                     r"error=mcp_gateway\.backend\.BackendFailure$", shown, re.M), shown
+    assert "unexpected gateway error" not in shown
 
 
-async def test_a_resource_scheme_from_a_backend_is_not_printed(tmp_path, monkeypatch):
-    """Two backends with one URI scheme: the refusal names them, not the scheme they sent."""
-    first, clients = config_text(1).split("[clients.local-dev]")
-    path = tmp_path / "two.toml"
-    path.write_text(f"""{first}
-[backends.other]
-url = "http://127.0.0.1:1/mcp"
-prefix = "other"
-key_env = "GATEWAY_KEY_OTHER"
-scopes = ["other:read"]
-tool_scope = "other:read"
-tools = []
+async def test_a_missing_tool_isolates_the_backend(startup):
+    body = (b'{"jsonrpc": "2.0", "id": REQUEST_ID, "result": {"resultType": "complete", "ttlMs": 0, "cacheScope": '
+            b'"private", "tools": [{"name": "session_summary", "description": "ZEBRAHEAD", "inputSchema": '
+            b'{"type": "object"}}]}}')
+    startup.backend.faults["tools/list"] = Fault(body=body, headers={"Content-Type": "application/json"})
+    await startup("isolated", r"backend 'training' does not offer configured tools \['cycle_state', .*\]")
 
-[clients.local-dev]{clients}""", "utf-8")
-    monkeypatch.setenv("GATEWAY_KEY_TRAINING", new_key())
-    monkeypatch.setenv("GATEWAY_KEY_OTHER", new_key())
 
-    async def discover(self, request_id):
-        names = self.config.tools
-        return BackendSnapshot(tools=[types.Tool(name=name, input_schema={"type": "object"}) for name in names],
-                               prompts=[types.Prompt(name=name) for name in self.config.prompts],
-                               resources=[types.Resource(name="a", uri=f"{HEAD}://a")])
+# Counts the checks in a file, so that a test can wait for a repeated one.
+COUNTED = """
+from mcp_gateway import backend
+counted = backend.BackendClient.discover
+async def discover(self, request_id):
+    with open(r"FILE", "a") as file:
+        file.write(self.config.name + " ")
+    return await counted(self, request_id)
+backend.BackendClient.discover = discover
+"""
 
-    monkeypatch.setattr(BackendClient, "discover", discover)
-    with pytest.raises(StartupRefused) as refused:
-        await prepare(parse_args(["--config", str(path), *DEV_ARGS]))
-    assert_no_content(str(refused.value))
-    assert "backends 'training' and 'other' use the same resource URI scheme" in str(refused.value)
+
+def wait_for_repeated_checks(path, name: str) -> None:
+    wait_until(lambda: path.exists() and path.read_text().split().count(name) >= 3)  # the second one is over
+
+
+@pytest.mark.parametrize("scheme, reason", [
+    ("notes", "backend 'other' offers a resource URI scheme that belongs to 'training'"),
+    (HEAD, "it offers resources with a URI scheme that is not in its 'resource_schemes'; they are left out"),
+])
+async def test_a_resource_scheme_from_a_backend_is_not_printed(tmp_path, real_backend, scheme, reason):
+    """Two backends, one with a URI scheme it did not declare: the log names the backends, not the scheme."""
+    real_port, key = real_backend
+    offer = f"""
+from mcp_gateway import backend
+import mcp_types as types
+real = backend.BackendClient.discover
+async def discover(self, request_id):
+    if self.config.name == "training":
+        return await real(self, request_id)
+    return backend.BackendSnapshot(tools=[types.Tool(name="search", input_schema={{"type": "object"}})],
+                                   resources=[types.Resource(name="a", uri="{scheme}://a")])
+backend.BackendClient.discover = discover
+""" + COUNTED.replace("FILE", str(tmp_path / "checks"))
+    config = config_text(real_port).replace("[clients.local-dev]", OTHER.replace("PORT", "1") + "[clients.local-dev]")
+    config = config.replace('scopes = ["training:read"]\n', 'scopes = ["training:read", "other:read"]\n').replace(
+        '"training_cycle_state"]', '"training_cycle_state", "other_search"]')
+    proc, port = run_gateway(tmp_path, config, key, *DEV_ARGS, times=QUICK_CHECKS, patch=offer,
+                             env_extra={"GATEWAY_KEY_OTHER": new_key()})
+    try:
+        wait_for_health(port, proc)
+        async with Client(f"http://127.0.0.1:{port}/mcp", mode="auto") as client:
+            uris = [str(resource.uri) for resource in (await client.list_resources()).resources]
+            names = {tool.name for tool in (await client.list_tools()).tools}
+            assert not (await client.call_tool(READ_TOOL, {})).is_error  # the first backend works as always
+            with pytest.raises(MCPError) as caught:
+                await client.read_resource(f"{HEAD}://a")
+            assert caught.value.error.message == "Resource not found"
+            assert not (await client.call_tool("training_constraints", {})).is_error
+            wait_for_repeated_checks(tmp_path / "checks", "other")
+            other = await client.call_tool("other_search", {})
+            assert other.is_error and other.content[0].text.startswith("Serviço indisponível. Nada foi enviado.") is (
+                scheme == "notes")  # isolated; with an undeclared scheme the rest of the backend is used
+            shown = client.instructions + "".join(block.text for block in other.content)
+        health = services_health(port)
+    finally:
+        proc.stop()
+    assert uris == [RESOURCE] and {READ_TOOL, "other_search"} <= names
+    assert health == (503, '{"status":"degraded","affected":1}')
+    assert final_output(proc).count(reason) == 1
+    assert HEAD.lower() not in (final_output(proc) + shown).lower()
 
 
 # --- 2. No request follows a redirect ---
@@ -274,13 +321,13 @@ def redirect(status: int, location: str | None, *, after_backend: bool = False, 
 async def test_a_redirect_is_not_followed_and_its_address_is_not_logged(gateway, status, operation):
     method, name, expected = OPERATIONS[operation]
     gateway.backend.faults[method] = redirect(status, "/moved", after_backend=True)
-    text = await run(gateway.url, operation)
+    text = await run(gateway.url, operation, in_full=True)
     # The backend did the work once, before it answered with the redirect.
     assert [(seen.path, seen.name) for seen in gateway.backend.sent(method)] == [("/mcp", name)]
     assert text.startswith(expected)
     out, err = gateway.output()
     assert_no_content(out + err, key=gateway.key, port=gateway.backend.port)
-    request_id = re.search(r"\(request ([0-9a-f]{32})\)$", text).group(1)
+    request_id = request_id_of(text)
     assert f"backend=training request={request_id} status={status} error=mcp_gateway.backend.BackendRedirect" in err
 
 
@@ -329,30 +376,26 @@ async def test_a_resumed_event_stream_does_not_follow_a_redirect(gateway):
     assert_no_content(out + err, key=gateway.key, port=gateway.backend.port)
 
 
+REDIRECTED = "its configured URL answers with a redirect. Configure the URL that answers directly"
+
+
 @pytest.mark.parametrize("method", ["server/discover", "tools/list", "resources/list", "prompts/list"])
 @pytest.mark.parametrize("status", [302, 307, 308])
-def test_a_redirect_at_start_refuses_it_and_says_why(startup, status, method):
+async def test_a_redirect_at_start_isolates_the_backend_and_says_why(startup, status, method):
     startup.backend.faults[method] = redirect(status, "/moved")
-    code, output = startup()
-    assert code == 1
-    assert ("mcp-gateway: backend 'training' cannot be used: its configured URL answers with a redirect. "
-            "Configure the URL that answers directly") in output
+    await startup("isolated", REDIRECTED)
     assert "/moved" not in [seen.path for seen in startup.backend.seen]
 
 
-def test_a_wrong_path_is_not_reported_as_a_redirect(startup):
-    code, output = startup(config_text(startup.real_port).replace("/mcp\"", "/wrong\""))
-    assert code == 1
-    assert "mcp-gateway: backend 'training' is not reachable: BackendFailure" in output
-    assert " status=404 " in output and "redirect" not in output
+async def test_a_wrong_path_is_not_reported_as_a_redirect(startup):
+    shown = await startup("not answering yet", r"the check failed with \S+",
+                          config_text(startup.backend.port).replace("/mcp\"", "/wrong\""))
+    assert " status=404" in shown and "redirect" not in shown
 
 
-def test_a_trailing_slash_that_redirects_refuses_the_start(startup):
+async def test_a_trailing_slash_that_redirects_isolates_the_backend(startup):
     """The fictional backend serves /mcp and answers /mcp/ with a redirect, as many servers do."""
-    config = config_text(startup.real_port).replace("/mcp\"", "/mcp/\"")
-    code, output = startup(config)
-    assert code == 1
-    assert "its configured URL answers with a redirect" in output
+    await startup("isolated", REDIRECTED, config_text(startup.backend.port).replace("/mcp\"", "/mcp/\""))
 
 
 # --- 3. Protection: normal answers and unexpected errors ---
@@ -413,6 +456,10 @@ WRAPPER = """
 import logging, sys, threading, warnings
 import mcp_gateway.safe_logging as safe_logging
 import mcp_gateway.cli as cli, mcp_gateway.policy as policy, mcp_gateway.backend as backend
+try:
+    import mcp_gateway.services as services
+except ImportError:
+    services = cli  # before ADR 011 the start built the catalog there
 import mcp.server.streamable_http_manager as manager
 def broken(*args, **kwargs):
     raise RuntimeError("ZEBRAHEAD fictional text ZEBRATAIL")
@@ -436,7 +483,7 @@ async def keyless(self, *args, **kwargs):
 def warned(*args, **kwargs):
     warnings.warn("ZEBRAHEAD fictional text ZEBRATAIL")
     return original(*args, **kwargs)
-original, real_call = cli.build_catalog, backend.BackendClient.call_tool
+original, real_call = services.build_catalog, backend.BackendClient.call_tool
 {patch}
 sys.exit(cli.main(sys.argv[1:]))
 """
@@ -476,7 +523,7 @@ async def test_an_unexpected_error_in_a_request_stays_visible(tmp_path, real_bac
 
 def test_an_unexpected_error_at_start_stays_visible(tmp_path, real_backend):
     real_port, key = real_backend
-    proc, _ = run_patched(tmp_path, real_port, key, "cli.build_catalog = broken")
+    proc, _ = run_patched(tmp_path, real_port, key, "services.build_catalog = broken")
     try:
         assert proc.popen.wait(timeout=30) == 1
     finally:
@@ -506,7 +553,7 @@ def test_a_failed_application_start_stays_visible(tmp_path, real_backend):
 def test_errors_outside_a_request_show_no_content(tmp_path, real_backend, case, line):
     """Python prints the text of these by itself, around `logging`."""
     real_port, key = real_backend
-    proc, port = run_patched(tmp_path, real_port, key, f"case = '{case}'; cli.build_catalog = hooked")
+    proc, port = run_patched(tmp_path, real_port, key, f"case = '{case}'; services.build_catalog = hooked")
     try:
         wait_for_health(port, proc)
     finally:
@@ -535,24 +582,37 @@ async def test_an_error_in_the_gateways_own_client_code_shows_its_place(tmp_path
     assert "backend call failed" not in output
 
 
-def test_an_error_in_the_gateways_own_client_code_at_start_is_not_blamed_on_the_backend(tmp_path, real_backend):
+async def test_an_error_in_the_gateways_own_client_code_at_start_is_not_blamed_on_the_backend(tmp_path, real_backend):
     real_port, key = real_backend
-    proc, _ = run_patched(tmp_path, real_port, key, "cli.load_backend_keys = lambda config: {'training': None}")
+    faulty = FaultyBackend(real_port)
+    proc, port = run_gateway(tmp_path, config_text(faulty.port), key, *DEV_ARGS, times=QUICK_CHECKS, patch="""
+import mcp_gateway.cli as cli
+cli.load_backend_keys = lambda config: {'training': None}
+""" + COUNTED.replace("FILE", str(tmp_path / "checks")))
     try:
-        assert proc.popen.wait(timeout=30) == 1
+        wait_for_health(port, proc)
+        wait_for_repeated_checks(tmp_path / "checks", "training")
+        async with Client(f"http://127.0.0.1:{port}/mcp", mode="auto") as client:
+            assert [tool.name for tool in (await client.list_tools()).tools] == ["training_constraints"]
+            text = "\n\n".join(block.text for block in (await client.call_tool(READ_TOOL, {})).content)
+            shown = text + client.instructions
+        health = services_health(port)
     finally:
         proc.stop()
+        faulty.stop()
     output = final_output(proc)
-    assert_no_content(output, key=key)
-    assert ("mcp-gateway: the gateway failed while reading backend 'training': the error is in the gateway, "
-            "and the log shows where") in output
+    assert_no_content(output + shown + health[1], key=key)
+    assert text.startswith("Serviço indisponível. Nada foi enviado. (request ") and health[0] == 503
+    assert faulty.seen == []  # the signature fails, so nothing is sent
+    assert re.search(r"backend is not answering yet: the error is in the gateway: \S*TypeError at "
+                     r"mcp_gateway\.assertion\.sign:\d+ backend=training", output), output
     assert re.search(r"^    at mcp_gateway\.assertion\.sign:\d+$", output, re.M), output
-    assert "not reachable" not in output
+    assert "the check failed" not in output and "backend call failed" not in output
 
 
 def test_a_python_warning_shows_its_type_only(tmp_path, real_backend):
     real_port, key = real_backend
-    proc, port = run_patched(tmp_path, real_port, key, "cli.build_catalog = warned")
+    proc, port = run_patched(tmp_path, real_port, key, "services.build_catalog = warned")
     try:
         wait_for_health(port, proc)
     finally:

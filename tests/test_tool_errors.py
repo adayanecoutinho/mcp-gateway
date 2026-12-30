@@ -22,7 +22,7 @@ import pytest
 from mcp import Client
 from mcp.shared.exceptions import MCPError
 
-from conftest import config_text, free_port, new_key, start_backend
+from conftest import NOTICE, config_text, free_port, new_key, start_backend
 from mcp_gateway import audit
 from mcp_gateway.backend import MODERN_PROTOCOL, BackendClient, BackendSnapshot, call_mode
 from mcp_gateway.catalog import build_catalog
@@ -48,6 +48,7 @@ UNKNOWN_OUTCOME = "Não sei se a ação foi concluída. Confira antes de repetir
 PROMPT = "training_weekly_review"
 RESOURCE = "notes://methodology/a.md"
 REQUEST_ID = re.compile(r"\(request [0-9a-f]{32}\)$")
+DETAIL = f"Backend: training\n\n{NOTICE}"  # what follows the message of every failed call (ADR 011)
 # Words that would only appear if a backend detail leaked into the answer.
 LEAK_MARKERS = ("ZEBRAMARKER", "Traceback", "127.0.0.1", "http://", "Connect", "Error:")
 
@@ -103,10 +104,11 @@ def silent_port():
 
 def assert_tool_error(result: types.CallToolResult, message: str) -> None:
     assert result.is_error is True
-    [block] = result.content
+    block, detail = result.content
     assert REQUEST_ID.sub("(request)", block.text) == f"{message} (request)"
+    assert detail.text == DETAIL
     for marker in LEAK_MARKERS:
-        assert marker not in block.text
+        assert marker not in block.text + detail.text
 
 
 @pytest.fixture
@@ -218,8 +220,9 @@ async def test_resources_and_prompts_keep_the_internal_error(mode):
             with pytest.raises(MCPError) as caught:
                 await call()
             assert caught.value.error.code == types.INTERNAL_ERROR
-            assert caught.value.error.message.startswith("Backend error (request ")
-            assert REQUEST_ID.search(caught.value.error.message)
+            message, _, detail = caught.value.error.message.partition("\n\n")
+            assert REQUEST_ID.sub("(request)", message) == "Backend error (request)"
+            assert detail == DETAIL
 
 
 @pytest.mark.parametrize("mode", MODES)
@@ -229,7 +232,9 @@ async def test_resources_and_prompts_keep_the_timeout_message(silent_port, mode)
         for call in (lambda: client.read_resource(RESOURCE), lambda: client.get_prompt(PROMPT, {"focus": "x"})):
             with pytest.raises(MCPError) as caught:
                 await call()
-            assert REQUEST_ID.sub("(request)", caught.value.error.message) == "Backend timeout (request)"
+            message, _, detail = caught.value.error.message.partition("\n\n")
+            assert REQUEST_ID.sub("(request)", message) == "Backend timeout (request)"
+            assert detail == DETAIL
 
 
 class RawFailingBackend:

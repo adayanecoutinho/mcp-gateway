@@ -16,6 +16,17 @@ tools = [
   "cycle_state",
   "weekly_cardio",
 ]
+resource_schemes = ["notes"]
+
+# What the client sees while the backend is down. Stop the fictional backend to try it.
+[backends.training.unavailable]
+tool = "training_constraints"
+notice = """
+The training data is unavailable or did not answer. Do not assume that there is no \
+restriction: say that you could not check. Call training_constraints the next time \
+training comes up in the conversation, not again in this same answer. This notice stops \
+being valid when training_constraints answers without an error, but a notice inside \
+that answer still holds."""
 
 # The one client. training_weekly_cardio is left out on purpose: the demonstration
 # calls it to show the answer for a tool the client may not use.

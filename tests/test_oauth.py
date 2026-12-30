@@ -77,6 +77,11 @@ scopes = ["brain:training:read", "brain:health:read", "brain:training:write", "b
 default_tool_scopes = ["brain:training:read", "brain:health:read"]
 tools = ["search", "read_entry", "open_items"]
 prompts = []
+resource_schemes = []
+
+[backends.brain.unavailable]
+tool = "search"
+notice = "The fictional records are unavailable or did not answer. Do not assume that nothing is recorded."
 
 [clients.claude]
 scopes = ["training:read", "brain:training:read", "brain:health:read"]
@@ -1030,3 +1035,8 @@ def test_auth_subcommand_flags_are_not_abbreviated(tmp_path, capsys):
     with pytest.raises(SystemExit):
         run_auth_command(["revoke-all", "--auth", str(tmp_path / "auth.db")], {})
     assert not (tmp_path / "auth.db").exists()
+
+
+async def test_the_state_of_the_backends_needs_no_token_and_names_none(gw):
+    answer = await gw.http.get("/health/services")
+    assert (answer.status_code, answer.json()) == (200, {"status": "ok", "affected": 0})

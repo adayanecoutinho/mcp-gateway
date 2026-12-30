@@ -19,7 +19,7 @@ Five decisions shaped the gateway. Each one links to its architecture decision r
 - **Context.** One connection now leads to several private systems. A single entry point must not become a single place where access control can fail.
 - **Decision.** Three limits apply at once: what the token was granted, the client's maximum and the client's profile. On top of them, each client has an explicit list of tools. The gateway filters the list before it answers, and a call to a hidden tool gets the same "unknown tool" answer as a wrong name. A write scope is refused without its read scope.
 - **Alternatives.** One scope per backend: simpler, but it loses the split between read and write. One scope per tool: precise, but the consent page becomes a long list. Letting a write scope count as read: convenient, but the rule would be hidden in the code.
-- **Trade-off.** A new tool needs a line in the configuration for the backend and one for each client. The gateway reads both at start, so it also needs a restart.
+- **Trade-off.** A new tool needs a line in the configuration for the backend and one for each client. The gateway reads the configuration at start, so it also needs a restart.
 - **Consequence.** The first version had one scope for a whole backend. The knowledge base has separate health and training scopes, so ADR 007 added a list of accepted scopes per tool, without changing the training configuration.
 
 ## 3. The client's token stops at the gateway

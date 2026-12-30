@@ -22,7 +22,7 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 
 from . import __version__, audit, safe_logging
-from .backend import BackendClient, BackendFailure, BackendTimeout
+from .backend import BackendClient, BackendError, BackendRedirect, BackendTimeout
 from .policy import ClientView
 
 ViewResolver = Callable[[ServerRequestContext[Any] | None], ClientView]
@@ -31,6 +31,8 @@ InstructionsSource = Callable[[], str | None]
 # The answer when a tool that may write fails or times out: the gateway cannot tell
 # whether the backend did it.
 MSG_UNKNOWN_OUTCOME = "Não sei se a ação foi concluída. Confira antes de repetir."
+# The answer for a backend that never answered or is set up wrongly: nothing goes to it.
+MSG_NOTHING_SENT = "Serviço indisponível. Nada foi enviado."
 
 
 class GatewayServer(Server):
@@ -63,16 +65,23 @@ def _may_write(tool: types.Tool) -> bool:
     return tool.annotations is None or tool.annotations.read_only_hint is not True
 
 
+def _answered_no(exc: Exception) -> bool:
+    """Whether the backend itself refused the request, which proves that it is up."""
+    return (isinstance(exc, BackendError) and exc.code == types.INVALID_PARAMS and not exc.by_gateway
+            and not isinstance(exc, (BackendRedirect, BackendTimeout)))
+
+
 def _elapsed_ms(started: float) -> int:
     return int((time.monotonic() - started) * 1000)
 
 
 def build_server(resolve_view: ViewResolver, backends: dict[str, BackendClient],
-                 instructions: str | InstructionsSource) -> Server:
+                 instructions: str | InstructionsSource, lifespan: Callable[[Any], Any] | None = None) -> Server:
     """Build the low-level SDK server whose handlers enforce the client view.
 
     `resolve_view` raises PermissionError when the request has no usable
-    identity; the request then fails without reaching any backend.
+    identity; the request then fails without reaching any backend. `lifespan`
+    runs once, for as long as the HTTP application.
     """
 
     def view_of(ctx) -> ClientView:
@@ -87,7 +96,11 @@ def build_server(resolve_view: ViewResolver, backends: dict[str, BackendClient],
 
     async def forward(view: ClientView, *, backend: str, method: str, tool: str | None,
                       call: Callable[[str], Awaitable[Any]], started: float, may_write: bool = False) -> Any:
-        """Call the backend; a failure answers with the request id and no detail.
+        """Call the backend; a failure answers with the request id, the backend's name and its notice.
+
+        The notice is a fixed text of the configuration (ADR 011). It is left
+        out only when the backend itself refused the request as invalid. A
+        backend that takes no calls gets nothing, and the answer says so.
 
         For `tools/call` the failure is a `CallToolResult` with `isError` set,
         as the MCP specification asks, so the model sees it and can recover.
@@ -99,25 +112,31 @@ def build_server(resolve_view: ViewResolver, backends: dict[str, BackendClient],
         The call is never repeated.
         """
         request_id = _request_id()
-        outcome = "ok"
+        outcome, sent, notice = "ok", view.catalog.takes_calls(backend), True
         try:
-            return await call(request_id)
+            if sent:
+                return await call(request_id)
+            outcome = "backend_error"
+            message = f"{MSG_NOTHING_SENT} (request {request_id})"
         except BackendTimeout:
             outcome = "timeout"
             message = f"Backend timeout (request {request_id})"
         except Exception as exc:  # noqa: BLE001 - the detail stays out of the answer and the log
             outcome = "backend_error"
             message = f"Backend error (request {request_id})"
-            if not isinstance(exc, BackendFailure):  # the backend client has logged those
+            notice = not _answered_no(exc)
+            if not isinstance(exc, BackendError):  # the backend client has logged those
                 safe_logging.unexpected_error(exc, backend=backend, request_id=request_id)
         finally:
             audit.record(event="mcp.call", client_id=view.client_id, backend=backend, method=method, tool=tool,
                          outcome=outcome, duration_ms=_elapsed_ms(started), request_id=request_id)
-        if may_write:
+        if may_write and sent:
             message = f"{MSG_UNKNOWN_OUTCOME} (request {request_id})"
+        detail = f"Backend: {backend}" + (f"\n\n{view.config.backends[backend].notice}" if notice else "")
         if method == "tools/call":
-            return types.CallToolResult(content=[types.TextContent(type="text", text=message)], is_error=True)
-        raise MCPError(code=types.INTERNAL_ERROR, message=message)
+            return types.CallToolResult(
+                content=[types.TextContent(type="text", text=text) for text in (message, detail)], is_error=True)
+        raise MCPError(code=types.INTERNAL_ERROR, message=f"{message}\n\n{detail}")
 
     def deny(view: ClientView, *, method: str, backend: str | None, tool: str | None, started: float) -> None:
         audit.record(event="mcp.call", client_id=view.client_id, backend=backend, method=method, tool=tool,
@@ -134,16 +153,18 @@ def build_server(resolve_view: ViewResolver, backends: dict[str, BackendClient],
         route = view.tool(params.name)
         if route is None:
             # Same answer whether the tool is off the allowlist or does not exist (ADR 002).
-            known = view.catalog.tools.get(params.name)
-            deny(view, method="tools/call", backend=known[0].backend if known else None,
+            known = view.catalog.tool_routes.get(params.name)
+            deny(view, method="tools/call", backend=known.backend if known else None,
                  tool=params.name if known else None, started=started)
             raise MCPError(code=types.INVALID_PARAMS, message=f"Unknown tool: {params.name}")
-        client = backends[route.backend]
+        client, version = backends[route.backend], view.catalog.versions.get(route.backend)
+        _, listed = view.catalog.tools.get(route.public, (None, None))
         return await forward(
             view, backend=route.backend, method="tools/call", tool=route.public, started=started,
-            may_write=_may_write(view.catalog.tools[route.public][1]),
+            may_write=listed is None or _may_write(listed),
             call=lambda rid: client.call_tool(route.original, params.arguments, subject=view.client_id,
-                                              scopes=view.scopes_for(route.backend), request_id=rid),
+                                              scopes=view.scopes_for(route.backend), request_id=rid,
+                                              version=version),
         )
 
     async def list_prompts(ctx, params) -> types.ListPromptsResult:
@@ -156,15 +177,16 @@ def build_server(resolve_view: ViewResolver, backends: dict[str, BackendClient],
         started, view = time.monotonic(), view_of(ctx)
         route = view.prompt(params.name)
         if route is None:
-            known = view.catalog.prompts.get(params.name)
-            deny(view, method="prompts/get", backend=known[0].backend if known else None, tool=None,
+            known = view.catalog.prompt_routes.get(params.name)
+            deny(view, method="prompts/get", backend=known.backend if known else None, tool=None,
                  started=started)
             raise MCPError(code=types.INVALID_PARAMS, message=f"Unknown prompt: {params.name}")
-        client = backends[route.backend]
+        client, version = backends[route.backend], view.catalog.versions.get(route.backend)
         return await forward(
             view, backend=route.backend, method="prompts/get", tool=None, started=started,
             call=lambda rid: client.get_prompt(route.original, params.arguments, subject=view.client_id,
-                                               scopes=view.scopes_for(route.backend), request_id=rid),
+                                               scopes=view.scopes_for(route.backend), request_id=rid,
+                                               version=version),
         )
 
     async def list_resources(ctx, params) -> types.ListResourcesResult:
@@ -186,11 +208,11 @@ def build_server(resolve_view: ViewResolver, backends: dict[str, BackendClient],
         if backend is None:
             deny(view, method="resources/read", backend=None, tool=None, started=started)
             raise MCPError(code=types.INVALID_PARAMS, message="Resource not found")
-        client = backends[backend]
+        client, version = backends[backend], view.catalog.versions.get(backend)
         return await forward(
             view, backend=backend, method="resources/read", tool=None, started=started,
             call=lambda rid: client.read_resource(uri, subject=view.client_id,
-                                                  scopes=view.scopes_for(backend), request_id=rid),
+                                                  scopes=view.scopes_for(backend), request_id=rid, version=version),
         )
 
     server = GatewayServer(
@@ -204,6 +226,7 @@ def build_server(resolve_view: ViewResolver, backends: dict[str, BackendClient],
         on_list_resources=list_resources,
         on_list_resource_templates=list_resource_templates,
         on_read_resource=read_resource,
+        **({"lifespan": lifespan} if lifespan else {}),
     )
     if not isinstance(instructions, str):
         server._instructions_source = instructions
@@ -211,6 +234,7 @@ def build_server(resolve_view: ViewResolver, backends: dict[str, BackendClient],
 
 
 async def health(_: Request) -> JSONResponse:
+    """The process answers. A backend that is down does not change it: see `services.Services.health`."""
     return JSONResponse({"status": "ok"})
 
 
