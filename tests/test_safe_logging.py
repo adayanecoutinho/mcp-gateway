@@ -119,6 +119,14 @@ async def test_a_failure_in_the_formatter_keeps_the_answer_and_the_audit(audited
     assert set(stderr.getvalue().splitlines()) == {"mcp-gateway: a log line could not be written"}
 
 
+def test_the_line_about_a_lost_line_shows_nothing_of_the_error(capsys):
+    def broken(*args, **kwargs):
+        raise RuntimeError("ZEBRAMARKER")
+
+    safe_logging.attempt(broken, "ZEBRAMARKER", backend="ZEBRAMARKER")
+    assert capsys.readouterr() == ("", "mcp-gateway: a log line could not be written\n")
+
+
 async def test_calls_at_the_same_time_keep_their_backend_and_request(stderr):
     """Every answer waits for the others, so all the calls are open when the lines are written."""
     calls = 8

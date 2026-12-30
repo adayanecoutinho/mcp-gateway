@@ -468,6 +468,38 @@ def raising(*args, **kwargs):
     raise RuntimeError(MARKER)
 
 
+async def test_the_loop_goes_on_when_neither_the_catalog_nor_the_log_line_can_be_written(monkeypatch, quick):
+    services, client = one_backend(offer(), offer("Second."))
+    await services.start()
+    old, real = services.catalog, services_module.build_catalog
+    monkeypatch.setattr(services_module, "build_catalog", raising)
+    monkeypatch.setattr(safe_logging, "unexpected_error", raising)
+    server = build_server(lambda ctx: view(services), services.backends, "Fictional.")
+    async with services.lifespan(None):  # an error that left the loop would end this block, and /mcp with it
+        await until(lambda: client.discoveries > 5)
+        assert services.catalog is old
+        async with Client(server, mode="auto") as caller:
+            assert (await caller.call_tool("training_session_summary", {})).content[0].text == "done"
+        monkeypatch.setattr(services_module, "build_catalog", real)
+        await until(lambda: services.catalog is not old)
+        assert await state(services) == (200, {"status": "ok", "affected": 0})
+
+
+async def test_a_backend_comes_back_while_its_state_line_can_never_be_written(monkeypatch, quick):
+    services, client = one_backend(offer(), failure())
+    await services.start()
+    monkeypatch.setattr(safe_logging, "backend_state", raising)
+    async with services.lifespan(None):
+        await until(lambda: services.catalog.states["training"] is DOWN)
+        assert await state(services) == (503, {"status": "degraded", "affected": 1})
+        client.steps = [offer()]
+        await until(lambda: services.catalog.states["training"] is ACTIVE)
+        count = client.discoveries
+        await until(lambda: client.discoveries > count + 2)  # and it stays so
+        assert await state(services) == (200, {"status": "ok", "affected": 0})
+        assert NOTICE not in view(services).instructions()
+
+
 # An error in the code that handles errors, or in the check itself: (where, name, what the backend does then).
 BROKEN = {
     "explain": (services_module, "explain", "lost"),

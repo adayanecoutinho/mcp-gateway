@@ -48,7 +48,7 @@ Starting without it is not enough. If its tools just disappear, the model sees a
 - One immutable object holds the lists, the states and the protocol versions. It is replaced in one step, and a request keeps the one it began with.
 - An unexpected error while a backend is checked, also in the code that handles errors, counts as a failed check of that backend and of no other. The loop goes on.
 - The same rule holds for building the catalog. If it breaks only with the new answer of one backend, that is a failed check of that backend: at start it has only its notice tool, and later its old lists stay and the notice comes with the second failure in a row. If this happens to every backend at start, the gateway opens with only the notice tools.
-- If no catalog can be built even with that backend marked as failed, the start ends with exit code 1. In the background, the old catalog stays and the check does not count as finished, so `/health/services` answers 503 within 150 seconds.
+- If no catalog can be built even with that backend marked as failed, the start ends with exit code 1. In the background, the old catalog stays and the check does not count as finished, so `/health/services` answers 503 within 150 seconds. The log then has only `ERROR mcp_gateway unexpected gateway error`, with the place in the code and without the name of a backend.
 - A log line that cannot be written is lost, and nothing else changes.
 - The log has one line for each change of state or of reason. The repeated checks of a backend that keeps failing are quiet, and this does not hide the failure of a real call.
 
@@ -68,7 +68,7 @@ Starting without it is not enough. If its tools just disappear, the model sees a
 - Every deployment must add the new lines to its configuration before the new version starts. An older version ignores them.
 - **A client that kept old instructions and calls no tool does not see the notice.** The gateway cannot reach it.
 - **For up to two checks, an active backend that just stopped has no notice in the lists.** A call that fails in that time does carry it.
-- **A programming error in building the catalog looks like a backend that is down.** It does not refuse the start, and `/health` still answers 200. Only `/health/services` and the reason in the log, "the error is in the gateway", show it, so a deployment must check them before and after a new version is published.
-- **If the building fails while a backend is being marked as down, its old lists and its old section stay without the notice.** Failed answers still carry it, and `/health/services` answers 503 within 150 seconds. This limit is accepted.
+- **A programming error in building the catalog looks like a backend that is down.** It does not refuse the start, and `/health` still answers 200. Only `/health/services` and the log show it, with the reason "the error is in the gateway" or with the line `ERROR mcp_gateway unexpected gateway error`, so a deployment must check them before and after a new version is published.
+- **If the building fails while a backend is being marked as down, its old lists and its old section stay without the notice.** Failed answers still carry it, and `/health/services` answers 503 within 150 seconds. The log has only the `ERROR` line, as when no catalog can be built. This limit is accepted.
 - **`/health/services` has one answer for all backends.** While it is 503 because of one, such as an undeclared scheme, a second outage raises no new alert.
 - The notice also appears when a single read failed, so its text must not claim more than "unavailable or did not answer".
