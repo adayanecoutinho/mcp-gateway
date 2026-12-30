@@ -642,6 +642,19 @@ async def test_a_call_answers_when_its_error_cannot_be_classified_or_logged(monk
     assert result.content[1].text == f"Backend: training\n\n{NOTICE}"
 
 
+async def test_a_call_answers_when_an_unforeseen_error_cannot_be_logged(monkeypatch):
+    """The server writes this line itself, because the backend client did not see the error."""
+    services, client = one_backend(offer())
+    await services.start()
+    monkeypatch.setattr(client, "call_tool", raising)
+    monkeypatch.setattr(safe_logging, "unexpected_error", raising)
+    server = build_server(lambda ctx: view(services), services.backends, "Fictional.")
+    async with Client(server, mode="auto") as caller:
+        result = await caller.call_tool("training_cycle_state", {})
+    assert result.is_error and result.content[0].text.startswith("Não sei se a ação foi concluída.")
+    assert result.content[1].text == f"Backend: training\n\n{NOTICE}"
+
+
 async def test_a_stuck_loop_changes_the_health_answer(monkeypatch, quick):
     services, client = one_backend(offer(), anyio.sleep_forever)
     monkeypatch.setattr(services_module, "STALE_SECONDS", 0.3)
