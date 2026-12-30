@@ -1,0 +1,214 @@
+"""Process logs on stderr without content (ADR 003).
+
+The SDK, the HTTP client and the ASGI server put parts of a message in what
+they log: a piece of a response body, a redirect address, a header value. Their
+texts are often built before they reach `logging`, so no filter can tell the
+fixed part from the content. This module therefore never prints a text, an
+argument or an exception message that it did not write. It prints where the
+line came from, the types of the exceptions with the code locations they went
+through, and the backend and request id of the call in progress.
+
+The audit log and the auth events have their own handlers and are not affected.
+"""
+
+from __future__ import annotations
+
+import errno
+import logging
+import sys
+import threading
+import traceback
+import warnings
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from datetime import UTC, datetime
+from pathlib import Path
+
+LOGGER_NAME = "mcp_gateway"
+MAX_FRAMES = 30
+MAX_ERRORS = 10
+MAX_GROUP_MEMBERS = 1000
+
+_logger = logging.getLogger(LOGGER_NAME)
+_call: ContextVar[tuple[str, str] | None] = ContextVar("mcp_gateway_backend_call", default=None)
+
+
+@contextmanager
+def backend_call(backend: str, request_id: str) -> Iterator[None]:
+    """Lines logged inside, also by the SDK's tasks, name this backend and request."""
+    token = _call.set((backend, request_id))
+    try:
+        yield
+    finally:
+        _call.reset(token)
+
+
+def type_name(exc: BaseException) -> str:
+    """The exception's class, and the errno name of a system error. Never its text."""
+    cls = type(exc)
+    name = cls.__qualname__ if cls.__module__ == "builtins" else f"{cls.__module__}.{cls.__qualname__}"
+    code = errno.errorcode.get(exc.errno) if isinstance(exc, OSError) and isinstance(exc.errno, int) else None
+    return f"{name}[{code}]" if code else name
+
+
+def _leaves(exc: BaseException) -> tuple[list[BaseException], bool]:
+    """The errors inside nested exception groups, and whether the search was cut."""
+    leaves, waiting, visited = [], [exc], 0
+    while waiting and visited < MAX_GROUP_MEMBERS:
+        current = waiting.pop()
+        visited += 1
+        if isinstance(current, BaseExceptionGroup):
+            waiting.extend(reversed(current.exceptions))
+        else:
+            leaves.append(current)
+    return leaves, bool(waiting)
+
+
+def error_types(exc: BaseException) -> str:
+    """The types behind `exc`; an exception group hides them, so it is opened."""
+    leaves, cut = _leaves(exc)
+    names = list(dict.fromkeys(type_name(leaf) for leaf in leaves or [exc]))
+    return ",".join([*names, "...cut"] if cut else names)
+
+
+def _raised_by_gateway(exc: BaseException) -> bool:
+    """Whether the gateway's own code raised `exc`, directly or in a standard library call.
+
+    A failure of the backend is raised by the SDK or the HTTP client instead, or
+    by the gateway with an exception class of its own.
+    """
+    for leaf in _leaves(exc)[0]:
+        if type(leaf).__module__.partition(".")[0] == __package__:
+            continue
+        modules = [str(frame.f_globals.get("__name__")).partition(".")[0]
+                   for frame, _ in traceback.walk_tb(leaf.__traceback__)]
+        origin = next((name for name in reversed(modules) if name not in sys.stdlib_module_names), None)
+        if origin == __package__:
+            return True
+    return False
+
+
+def _describe(exc: BaseException) -> Iterator[str]:
+    """Each error behind `exc` with its code locations, without recursion and up to a limit."""
+    waiting, seen = [("error", exc)], set()
+    while waiting:
+        label, current = waiting.pop()
+        if id(current) in seen:
+            continue
+        if len(seen) == MAX_ERRORS:
+            yield f"  ... cut: only the first {MAX_ERRORS} errors are shown"
+            return
+        seen.add(id(current))
+        yield f"  {label} {type_name(current)}"
+        frames = [(frame.f_globals.get("__name__", "?"), frame.f_code.co_name, line)
+                  for frame, line in traceback.walk_tb(current.__traceback__)]
+        if len(frames) > MAX_FRAMES:
+            yield f"    ... {len(frames) - MAX_FRAMES} earlier calls"
+        for module, function, line in frames[-MAX_FRAMES:]:
+            yield f"    at {module}.{function}:{line}"
+        # The last one added is shown first: the members of a group, then the cause.
+        if current.__cause__ is not None:
+            waiting.append(("caused by", current.__cause__))
+        elif current.__context__ is not None and not current.__suppress_context__:
+            waiting.append(("while handling", current.__context__))
+        if isinstance(current, BaseExceptionGroup):
+            waiting.extend(("contains", inner) for inner in reversed(current.exceptions))
+
+
+class ContentFreeFormatter(logging.Formatter):
+    """'<UTC time> <LEVEL> <logger> <module.function:line> [backend= request=] [status=] [error=]'.
+
+    A line of this module has a fixed text in place of the code location.
+
+    `record.msg` and `record.args` are not printed. The one exception is
+    `fixed_text`, which only this module sets.
+    """
+
+    def format(self, record: logging.LogRecord) -> str:
+        stamp = datetime.fromtimestamp(record.created, tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        parts = [stamp, record.levelname, record.name]
+        text = getattr(record, "fixed_text", None)
+        parts.append(text or f"{record.module}.{record.funcName}:{record.lineno}")
+        call = getattr(record, "backend_call", None) or _call.get()
+        if call:
+            parts.append(f"backend={call[0]} request={call[1]}")
+        status = getattr(record, "status", None)
+        if isinstance(status, int):
+            parts.append(f"status={status}")
+        errors = [record.msg, *(record.args if isinstance(record.args, tuple) else ())]
+        types = [error_types(value) for value in errors if isinstance(value, BaseException)]
+        exc = record.exc_info[1] if isinstance(record.exc_info, tuple) else None
+        if exc is None and not types and record.levelno >= logging.ERROR:
+            # Some libraries put the traceback in the text while they handle the error.
+            exc = sys.exception()
+        if exc is not None:
+            types.append(error_types(exc))
+        failure = getattr(record, "failure", None)
+        if failure is not None:
+            types.append(error_types(failure))
+        if types:
+            parts.append(f"error={','.join(dict.fromkeys(types))}")
+        lines = [" ".join(parts)]
+        if exc is not None:
+            lines.extend(_describe(exc))
+        return "\n".join(lines)
+
+
+class _StderrHandler(logging.StreamHandler):
+    """A line that cannot be built or written is lost, and the caller goes on."""
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            super().emit(record)
+        except RecursionError:  # the one error that logging gives back to the caller
+            self.handleError(record)
+
+    def handleError(self, record: logging.LogRecord) -> None:  # noqa: N802 - the name logging calls
+        """The default prints the record's message and arguments; this prints neither."""
+        try:
+            self.stream.write("mcp-gateway: a log line could not be written\n")
+        except Exception:  # noqa: BLE001, S110 - stderr is gone, so nothing can be reported
+            pass
+
+
+def _log(level: int, text: str, *, exc: BaseException | None = None, **extra: object) -> None:
+    _logger.log(level, text, exc_info=exc, extra={"fixed_text": text, **extra})
+
+
+def backend_failed(backend: str, request_id: str, exc: BaseException, status: int | None = None) -> None:
+    """One line for a failed backend call: backend, request, HTTP status if it answered, type of error.
+
+    An error in the gateway's own code is reported as one, with its code locations.
+    """
+    if _raised_by_gateway(exc):
+        unexpected_error(exc, backend=backend, request_id=request_id)
+        return
+    _log(logging.WARNING, "backend call failed", backend_call=(backend, request_id), status=status, failure=exc)
+
+
+def unexpected_error(exc: BaseException | None, *, backend: str | None = None,
+                     request_id: str | None = None) -> None:
+    """An error the gateway did not foresee: its types and the code it went through."""
+    call = (backend, request_id) if backend and request_id else None
+    _log(logging.ERROR, "unexpected gateway error", exc=exc, backend_call=call)
+
+
+def _show_warning(message, category, filename, lineno, file=None, line=None) -> None:
+    # A warning's text can hold a value, such as the ones pydantic writes.
+    _log(logging.WARNING, f"python warning {category.__name__} at {Path(filename).name}:{lineno}")
+
+
+def configure() -> None:
+    """Make stderr content-free for the whole process. Called once, before anything else runs."""
+    root = logging.getLogger()
+    if not any(isinstance(handler, _StderrHandler) for handler in root.handlers):
+        handler = _StderrHandler(sys.stderr)
+        handler.setFormatter(ContentFreeFormatter())
+        root.addHandler(handler)
+    root.setLevel(logging.WARNING)
+    warnings.showwarning = _show_warning
+    # Python prints the exception text on these three paths, outside `logging`.
+    sys.excepthook = lambda _type, exc, _tb: unexpected_error(exc)
+    sys.unraisablehook = lambda args: unexpected_error(args.exc_value)
+    threading.excepthook = lambda args: unexpected_error(args.exc_value)

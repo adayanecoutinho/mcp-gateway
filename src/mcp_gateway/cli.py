@@ -22,7 +22,6 @@ from __future__ import annotations
 
 import argparse
 import ipaddress
-import logging
 import os
 import sys
 import uuid
@@ -31,8 +30,8 @@ from typing import Any
 
 import anyio
 
-from . import audit
-from .backend import BackendClient, BackendFailure, BackendTimeout
+from . import audit, safe_logging
+from .backend import BackendClient, BackendFailure, BackendRedirect, BackendTimeout
 from .catalog import CatalogError, build_catalog
 from .config import ConfigError, GatewayConfig, load_backend_keys, load_config
 from .policy import ClientView
@@ -182,12 +181,15 @@ async def prepare(args: argparse.Namespace, *, github=None):
     for name, client in backends.items():
         try:
             snapshots[name] = await client.discover(uuid.uuid4().hex)
+        except BackendRedirect:
+            raise StartupRefused(f"backend '{name}' cannot be used: its configured URL answers with a redirect. "
+                                 "Configure the URL that answers directly", EXIT_BACKEND) from None
         except (BackendFailure, BackendTimeout) as exc:
             raise StartupRefused(f"backend '{name}' is not reachable: {type(exc).__name__}", EXIT_BACKEND) from None
     try:
         catalog = build_catalog(config, snapshots)
     except CatalogError as exc:
-        raise StartupRefused(f"refusing to start: {exc}") from None
+        raise StartupRefused(f"refusing to start: {exc.public}") from None
 
     if mode.name == MODE_OAUTH:
         from .auth.app import TokenViews, app_auth_kwargs, build_provider, extra_routes, wrap_app
@@ -232,11 +234,10 @@ async def serve(args: argparse.Namespace) -> None:
 
         configure_auth_logging()
     _warn(mode)
-    # uvicorn applies its dictConfig in Config(). The installed config leaves
-    # existing loggers enabled, and the auth logger does not propagate, so the
-    # handler above is not swallowed. Re-apply after that config, then emit the
-    # startup line: a silent process was a level and a missing event, not a
-    # blocked stream.
+    # uvicorn gets no logging config of its own (`server_options`), so its lines go
+    # through the content-free root handler. The auth logger does not propagate and
+    # keeps its handler. Re-apply it after Config(), then emit the startup line: a
+    # silent process was a level and a missing event, not a blocked stream.
     config = uvicorn.Config(app, **server_options(args, mode))
     if mode.name == MODE_OAUTH:
         configure_auth_logging()
@@ -249,13 +250,13 @@ def server_options(args: argparse.Namespace, mode: Mode) -> dict:
     given (OAuth mode), so the rate limit keys anonymous routes by the real client
     address behind the proxy; otherwise the header is ignored."""
     forwarded = getattr(args, "forwarded_allow_ips", None) if mode.name == MODE_OAUTH else None
-    return {"host": args.host, "port": args.port, "log_level": "warning", "access_log": False,
+    return {"host": args.host, "port": args.port, "log_config": None, "log_level": "warning", "access_log": False,
             "server_header": False, "proxy_headers": bool(forwarded),
             "forwarded_allow_ips": forwarded or "127.0.0.1"}
 
 
 def main(argv: list[str] | None = None) -> int:
-    logging.basicConfig(level=logging.WARNING, stream=sys.stderr)
+    safe_logging.configure()
     argv = sys.argv[1:] if argv is None else argv
     if argv[:1] == ["auth"]:
         from .auth.cli import run_auth_command
