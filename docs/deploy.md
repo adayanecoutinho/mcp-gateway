@@ -96,7 +96,8 @@ The gateway refuses to start when an OAuth setting is missing or malformed, and 
    - Ask `GET /health/services` with the bearer header. `200` means that every backend answered with what the configuration expects, so no configured URL redirects those requests. `/health` proves nothing about the backends.
    - On `503`, look for `backend is <state>: <reason>` in the log. With `its configured URL answers with a redirect`, add or remove the slash at the end of that backend's `url` and start it again. The line does not show the destination.
    - A wrong path gives `the check failed with <type>`, usually with `status=404`. A wrong key gives `it refused the gateway's key or scopes` with `status=401`.
-   - `the error is in the gateway` is not about the URL or the backend. The reason and the `ERROR` line before it show where.
+   - `the error is in the gateway` is not about the URL or the backend. The reason shows the place in the code. It means that the new image must not be published, or must be replaced by the previous one if it already is (section 13, "To go back"), even when `/health` answers `200`. An error while the lists are put together does not refuse the start: it looks like a backend that is down.
+   - The `200` of `/health/services`, with every backend up, is mandatory on the private listener before every new image is published, and again on `mcp-gateway` after it.
    - An unsigned `curl` is not enough: a backend that checks the assertion first answers 401 on both forms and hides the redirect.
 6. Stop it after the test: `docker compose --profile private stop mcp-gateway-private`.
 7. Check the logs with fictional calls: one JSON audit line per request, with no argument, result, resource URI, token or assertion (ADR 003).
@@ -211,9 +212,9 @@ Rules for them:
 To move to the first version with these checks:
 
 1. Add the lines above to `gateway.toml` **before** the new image. The version before it ignores them. The new one refuses to start without them, with exit code 2 and the name of the missing line.
-2. Start the private listener from the new image (section 7). Continue only when its `/health/services` answers `200`. If a backend was already down, wait for it.
+2. Start the private listener from the new image (section 7). Its `/health/services` must answer `200`, with every backend up, before you continue. If a backend was already down, wait for it. A `503` with the reason `the error is in the gateway` in the log stops the change: keep the previous image, even if `/health` answers `200`.
 3. Check in the backends' logs, or with a timer around the start, how long a complete read of the lists takes. It must stay well below the 10-second limit; above 5 seconds, stop and review the limit first.
-4. Replace `mcp-gateway`, and check `/health/services` again.
+4. Replace `mcp-gateway`, and check `/health/services` again. It must answer `200` here too. On a `503` with the reason `the error is in the gateway`, go back to the previous image as described below, even if `/health` answers `200`.
 5. Point an external check at `/health/services`. While it answers `503` because of one backend, the outage of another one raises no new alert, so do not leave it that way.
 
 To go back, first turn off the external check of `/health/services`: the previous version answers 404 there. Then start the previous image. The new lines can stay.

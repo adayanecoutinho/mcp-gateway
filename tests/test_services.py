@@ -505,23 +505,70 @@ async def test_an_error_while_an_error_is_handled_still_brings_the_notice(monkey
     assert MARKER not in log.getvalue()
 
 
-async def test_lists_that_break_the_catalog_count_as_a_failed_check(monkeypatch, quick, log):
-    services, client = one_backend(offer(), offer("Bad."))
-    await services.start()
+@pytest.fixture
+def picky(monkeypatch):
+    """No catalog can be built with a list that has the description "Bad."."""
     real = services_module.build_catalog
 
-    def picky(config, snapshots, states):
+    def build(config, snapshots, states):
         if any(tool.description == "Bad." for snapshot in snapshots.values() for tool in snapshot.tools):
             raise RuntimeError(MARKER)
         return real(config, snapshots, states)
 
-    monkeypatch.setattr(services_module, "build_catalog", picky)
+    monkeypatch.setattr(services_module, "build_catalog", build)
+
+
+async def test_lists_that_break_the_catalog_count_as_a_failed_check(picky, quick, log):
+    services, client = one_backend(offer(), offer("Bad."))
+    await services.start()
     async with services.lifespan(None):
         await until(lambda: services.catalog.states["training"] is DOWN)
         assert NOTICE in view(services).instructions()
         await until(lambda: client.discoveries > 6)
     assert log.getvalue().count("unexpected gateway error") == 1
     assert log.getvalue().count("backend is down: the error is in the gateway: RuntimeError at ") == 1
+
+
+async def test_lists_that_break_the_catalog_bring_the_notice_at_the_second_check_and_a_good_answer_ends_it(picky):
+    services, _ = one_backend(offer(), offer("Bad."), offer("Bad."), offer("Third."))
+    await services.start()
+
+    def seen() -> tuple:
+        return services.catalog.states["training"], view(services).instructions(), view(services).tools()
+
+    first = seen()
+    assert first[0] is ACTIVE and f"{MARKER} section." in first[1] and NOTICE not in first[1]
+    await check(services)
+    assert seen() == first and await state(services) == (200, {"status": "ok", "affected": 0})
+    await check(services)
+    now, text, tools = seen()
+    assert now is DOWN and NOTICE in text and MARKER not in text
+    assert [tool.name for tool in tools] == [tool.name for tool in first[2]]  # the old list stays
+    assert await state(services) == (503, {"status": "degraded", "affected": 1})
+    await check(services)
+    now, text, tools = seen()
+    assert now is ACTIVE and text == first[1] and {tool.description for tool in tools} == {"Third."}
+    assert [tool.name for tool in tools] == [tool.name for tool in first[2]]
+    assert await state(services) == (200, {"status": "ok", "affected": 0})
+
+
+@pytest.mark.parametrize("script, expected", [("lost", UNSEEN), ("ok lost lost", DOWN)])
+async def test_a_backend_that_was_down_and_returns_with_lists_that_break_the_catalog_logs_the_new_reason(
+        picky, log, script, expected):
+    steps = [OFFERS[step] for step in script.split()]
+    services, _ = one_backend(*steps, offer("Bad."))
+    await services.start()
+    for _ in steps[1:]:
+        await check(services)
+    before = log.getvalue().splitlines()
+    assert f"backend is {expected.value}: the check failed with library.SomeError" in before[-1]
+    await check(services)
+    await check(services)
+    [line] = log.getvalue().splitlines()[len(before):]  # one line, and the second time nothing
+    assert re.search(rf"backend is {expected.value}: the error is in the gateway: "
+                     r"RuntimeError at mcp_gateway\.services\._replace:\d+ backend=training", line)
+    assert MARKER not in line and services.catalog.states["training"] is expected
+    assert NOTICE in view(services).instructions()
 
 
 @pytest.mark.parametrize("broken", ["discover", "catalog", "discover and log"])
@@ -540,12 +587,20 @@ async def test_an_unexpected_error_at_start_takes_down_only_its_own_backend(monk
             monkeypatch.setattr(safe_logging, name, raising)
     other = BackendSnapshot(instructions="Other section.", tools=[tool("search")])
     config = settings(scopes=["training:read", "other:read"], tools=["training_constraints", "other_search"])
-    services = Services(config, {"training": Scripted(offer() if broken == "catalog" else RuntimeError(MARKER)),
-                                 "other": Scripted(other)})
+    training, working = Scripted(offer() if broken == "catalog" else RuntimeError(MARKER)), Scripted(other)
+    services = Services(config, {"training": training, "other": working})
     await services.start()
     assert services.catalog.states == {"training": UNSEEN, "other": ACTIVE}
     text = view(services).instructions()
     assert NOTICE in text and "Other section." in text and MARKER not in text
+    assert OTHER_NOTICE not in text and await state(services) == (503, {"status": "degraded", "affected": 1})
+    server = build_server(lambda ctx: view(services), services.backends, "Fictional.")
+    async with Client(server, mode="auto") as caller:
+        result = await caller.call_tool("other_search", {})
+        assert not result.is_error and result.content[0].text == "done"
+        result = await caller.call_tool("training_constraints", {})
+        assert result.is_error and NOTICE in result.content[0].text
+    assert [name for name, _ in working.calls] == ["search"] and training.calls == []
 
 
 async def test_a_check_does_not_hold_an_error_that_ends_the_process():
