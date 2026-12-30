@@ -215,6 +215,19 @@ def test_other_start_requests_keep_the_content_out(startup, method, frame):
     assert code == 1 and "is not reachable" in output
 
 
+def test_a_list_that_never_ends_is_a_backend_failure(startup):
+    """The gateway raises this error itself, but the backend is the cause."""
+    body = (b'{"jsonrpc": "2.0", "id": REQUEST_ID, "result": {"resultType": "complete", "ttlMs": 0, '
+            b'"cacheScope": "private", "tools": [], "nextCursor": "more"}}')
+    startup.backend.faults["tools/list"] = Fault(body=body, headers={"Content-Type": "application/json"})
+    code, output = startup()
+    assert code == 1 and len(startup.backend.sent("tools/list")) == 50
+    assert re.search(r"WARNING mcp_gateway backend call failed backend=training request=[0-9a-f]{32} status=200 "
+                     r"error=mcp_gateway\.backend\.BackendFailure$", output, re.M), output
+    assert "unexpected gateway error" not in output
+    assert "mcp-gateway: backend 'training' is not reachable: BackendFailure" in output
+
+
 async def test_a_resource_scheme_from_a_backend_is_not_printed(tmp_path, monkeypatch):
     """Two backends with one URI scheme: the refusal names them, not the scheme they sent."""
     first, clients = config_text(1).split("[clients.local-dev]")
@@ -377,6 +390,14 @@ async def test_the_failure_line_has_the_http_status(gateway, status):
                      re.M), err
 
 
+async def test_a_call_without_an_answer_has_no_status(gateway):
+    """The older protocol generation gets a 200 to its handshake first; it says nothing about the call."""
+    gateway.backend.faults["tools/call"] = Fault(drop=True)
+    assert (await run(gateway.url, "read")).startswith("Backend error (request ")
+    _, err = gateway.output()
+    assert re.search(r"backend call failed backend=training request=[0-9a-f]{32} error=\S+$", err, re.M), err
+
+
 async def test_a_redirected_notification_does_not_spoil_a_write_that_worked(gateway):
     """Only the older protocol generation sends a notification, before the call."""
     gateway.backend.faults["notifications/initialized"] = redirect(307, "/moved")
@@ -512,6 +533,21 @@ async def test_an_error_in_the_gateways_own_client_code_shows_its_place(tmp_path
                      r"error=\S*TypeError$", output, re.M), output
     assert re.search(r"^    at mcp_gateway\.assertion\.sign:\d+$", output, re.M), output
     assert "backend call failed" not in output
+
+
+def test_an_error_in_the_gateways_own_client_code_at_start_is_not_blamed_on_the_backend(tmp_path, real_backend):
+    real_port, key = real_backend
+    proc, _ = run_patched(tmp_path, real_port, key, "cli.load_backend_keys = lambda config: {'training': None}")
+    try:
+        assert proc.popen.wait(timeout=30) == 1
+    finally:
+        proc.stop()
+    output = final_output(proc)
+    assert_no_content(output, key=key)
+    assert ("mcp-gateway: the gateway failed while reading backend 'training': the error is in the gateway, "
+            "and the log shows where") in output
+    assert re.search(r"^    at mcp_gateway\.assertion\.sign:\d+$", output, re.M), output
+    assert "not reachable" not in output
 
 
 def test_a_python_warning_shows_its_type_only(tmp_path, real_backend):

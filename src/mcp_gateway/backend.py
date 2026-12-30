@@ -46,9 +46,13 @@ def call_mode(negotiated: str | None) -> str:
 class BackendTimeout(Exception):
     """The backend did not answer within its timeout."""
 
+    by_gateway = False  # True when the gateway's own code raised the error behind it
+
 
 class BackendFailure(Exception):
     """The backend answered with an error, or could not be reached."""
+
+    by_gateway = False  # True when the gateway's own code raised the error behind it
 
 
 class BackendRedirect(BackendFailure):
@@ -60,8 +64,8 @@ class AssertionAuth(httpx2.Auth):
 
     `redirected` tells whether a JSON-RPC request got a 3xx answer. The SDK does
     not report it: some of those answers look like an error, others like a result.
-    `status` is the HTTP status of the last request, or None if it got no answer.
-    An answer to a notification counts for neither.
+    `status` is the HTTP status of the last such request, or None if it got no answer.
+    An answer to a notification, or to the GET that resumes a stream, counts for neither.
     """
 
     requires_request_body = True
@@ -134,7 +138,8 @@ class BackendClient:
             self._key, audience=self.config.name, subject=subject, scopes=scopes, request_id=request_id
         )
         timeout = self.config.timeout_seconds
-        cause: Exception
+        error: Exception | None = None
+        failure: BackendFailure | BackendTimeout
         with safe_logging.backend_call(self.config.name, request_id):
             try:
                 with anyio.fail_after(timeout):
@@ -152,17 +157,22 @@ class BackendClient:
                             result = await op(client)
                 if not auth.redirected:
                     return result
-                cause = BackendRedirect(self.config.name)
-            except TimeoutError:
-                # A redirect whose body never ends also runs out of time.
-                cause = (BackendRedirect if auth.redirected else BackendTimeout)(self.config.name)
+            except TimeoutError as exc:
+                error, failure = exc, BackendTimeout(self.config.name)
             except Exception as exc:  # noqa: BLE001 - any failure is a backend error to the caller
-                cause = BackendRedirect(self.config.name) if auth.redirected else exc
-            safe_logging.backend_failed(self.config.name, request_id, cause, auth.status)
-        if isinstance(cause, (BackendRedirect, BackendTimeout)):
-            raise cause
-        # The exception text may echo request content; it is dropped here.
-        raise BackendFailure(f"{self.config.name}: {type(cause).__name__}")
+                # The exception text may echo request content; it is dropped here.
+                error, failure = exc, BackendFailure(f"{self.config.name}: {type(exc).__name__}")
+            if auth.redirected:  # also when its body never ends and the time runs out
+                failure = BackendRedirect(self.config.name)
+            # The caller gets the same class either way: only the log and the start-up
+            # message tell a gateway error from a backend failure.
+            failure.by_gateway = error is not None and safe_logging.raised_by_gateway(error)
+            if failure.by_gateway:
+                safe_logging.unexpected_error(error, backend=self.config.name, request_id=request_id)
+            if auth.redirected or not failure.by_gateway:
+                cause = failure if isinstance(failure, (BackendRedirect, BackendTimeout)) else error
+                safe_logging.backend_failed(self.config.name, request_id, cause, auth.status)
+        raise failure
 
     async def discover(self, request_id: str) -> BackendSnapshot:
         """Read instructions and lists once, at gateway start."""

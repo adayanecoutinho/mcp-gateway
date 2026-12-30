@@ -26,6 +26,7 @@ class Fault:
     headers: dict[str, str] = field(default_factory=dict)
     after_backend: bool = False  # the backend runs the request before this answer
     only_path: str | None = None  # other paths get a normal answer
+    drop: bool = False  # close the connection without an answer
     together: threading.Barrier | None = None  # wait until this many requests are being answered
 
 
@@ -107,6 +108,9 @@ class FaultyBackend:
                         owner.forward(body, headers)
                     if fault.together:
                         fault.together.wait(20)
+                    if fault.drop:
+                        self.close_connection = True
+                        return
                     answer = fault.body.replace(b"REQUEST_ID", json.dumps(message.get("id")).encode())
                     self.answer(fault.status, fault.headers, answer)
                     return

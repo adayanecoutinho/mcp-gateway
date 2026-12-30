@@ -6,6 +6,8 @@ import dataclasses
 import io
 import logging
 import re
+import subprocess
+import sys
 import threading
 import tomllib
 
@@ -13,13 +15,14 @@ import anyio
 import pytest
 from mcp import Client
 
-from conftest import config_text, free_port
+from conftest import DEV_ARGS, base_env, config_text, free_port, new_key
 from faulty_backend import Fault, FaultyBackend
-from mcp_gateway import safe_logging
-from mcp_gateway.backend import BackendClient, BackendFailure
+from mcp_gateway import backend, safe_logging
+from mcp_gateway.backend import BackendClient, BackendFailure, BackendRedirect, BackendTimeout
+from mcp_gateway.cli import EXIT_BACKEND, StartupRefused, parse_args, prepare
 from mcp_gateway.config import parse_config
 from test_tool_errors import (  # noqa: F401 - `audited` is a fixture
-    UNKNOWN_OUTCOME, WRITE_TOOL, assert_audited, assert_tool_error, audited, gateway,
+    READ_TOOL, UNKNOWN_OUTCOME, WRITE_TOOL, assert_audited, assert_tool_error, audited, gateway,
 )
 
 pytestmark = pytest.mark.anyio
@@ -142,3 +145,141 @@ async def test_calls_at_the_same_time_keep_their_backend_and_request(stderr):
     for logger in ("mcp.client.streamable_http", "mcp_gateway"):  # the SDK's own line, and the gateway's
         found = re.findall(rf"(?:ERROR|WARNING) {re.escape(logger)} .*backend=(\S+) request=(\S+)", stderr.getvalue())
         assert sorted(found) == sorted(expected)
+
+
+CYCLE = """
+import os, threading
+from mcp_gateway import safe_logging
+first, second = ValueError("ZEBRAMARKER"), KeyError("ZEBRAMARKER")
+first.__cause__, second.__cause__ = second, first
+safe_logging.configure()
+limit = threading.Timer(3, os._exit, [9])  # an endless loop also fills the memory, so it ends soon
+limit.start()
+safe_logging.unexpected_error(first)
+limit.cancel()
+"""
+
+
+def test_errors_that_cause_each_other_are_shown_once():
+    done = subprocess.run([sys.executable, "-c", CYCLE], capture_output=True, text=True, timeout=60, env=base_env())
+    assert done.returncode == 0, "the log line did not end in 3 seconds"
+    assert done.stderr.splitlines()[1:] == ["  error ValueError", "  caused by KeyError"]
+
+
+def test_a_long_stack_keeps_the_place_of_the_error(stderr):
+    def innermost():
+        raise ValueError("ZEBRAMARKER")
+
+    def descend(depth: int):
+        return descend(depth - 1) if depth else innermost()
+
+    try:
+        descend(60)
+    except ValueError as exc:
+        safe_logging.unexpected_error(exc)
+    lines = stderr.getvalue().splitlines()
+    assert lines[2] == "    ... 33 earlier calls"  # this test, 61 of descend and the last one, less 30
+    assert len(lines) == 33 and ".innermost:" in lines[-1]
+
+
+def gateway_code(source: str) -> dict:
+    """Run `source` as if it were a module of the gateway, so its errors come from the gateway's code."""
+    module = {"__name__": "mcp_gateway.fictional"}
+    exec(source, module)  # noqa: S102 - fixed text from this file
+    return module
+
+
+BROKEN = """
+def deep():
+    error = ValueError("ZEBRAMARKER")
+    for _ in range(3000):
+        error = ExceptionGroup("ZEBRAMARKER", [error])
+    return error
+ERRORS = {
+    "timeout": lambda: TimeoutError("ZEBRAMARKER"),
+    "group never raised inside": lambda: ExceptionGroup("ZEBRAMARKER", [ValueError("ZEBRAMARKER")]),
+    "very deep group": deep,
+}
+def broken(kind):
+    raise ERRORS[kind]()
+"""
+
+
+@pytest.mark.parametrize("kind, answer, outcome", [
+    ("timeout", "Backend timeout", "timeout"),
+    ("group never raised inside", "Backend error", "backend_error"),
+    ("very deep group", "Backend error", "backend_error"),
+])
+async def test_an_error_the_gateway_raises_is_logged_as_its_own(audited, stderr, monkeypatch,  # noqa: F811
+                                                                kind, answer, outcome):
+    """The log names the gateway; the client's answer and the audit line are the ones of always."""
+    broken = gateway_code(BROKEN)["broken"]
+    monkeypatch.setattr(backend, "call_mode", lambda negotiated: broken(kind))
+    async with Client(gateway(1), mode="auto") as client:
+        result = await client.call_tool(READ_TOOL, {})
+    assert_tool_error(result, answer)
+    assert_audited(audited, result, READ_TOOL, outcome)
+    text = stderr.getvalue()
+    assert "ERROR mcp_gateway unexpected gateway error backend=training request=" in text, text
+    assert re.search(r"^    at mcp_gateway\.fictional\.broken:\d+$", text, re.M), text
+    assert "backend call failed" not in text and "ZEBRAMARKER" not in text
+
+
+async def test_a_backend_that_is_slow_is_still_the_backends_timeout(stderr):
+    """Protection: the time limit is raised in the gateway's process, but not by its code."""
+    faulty = FaultyBackend(1)
+    faulty.faults["tools/call"] = Fault(together=threading.Barrier(2))  # nobody else comes
+    config = parse_config(tomllib.loads(config_text(faulty.port))).backends["training"]
+    client = BackendClient(dataclasses.replace(config, timeout_seconds=0.5), b"\0" * 32)
+    try:
+        with pytest.raises(BackendTimeout):
+            await client.call_tool("cycle_state", {}, subject="a", scopes=[], request_id="r")
+    finally:
+        faulty.faults["tools/call"].together.abort()
+        faulty.stop()
+    assert stderr.getvalue().endswith("backend call failed backend=training request=r "
+                                      "error=mcp_gateway.backend.BackendTimeout\n")
+
+
+async def test_a_gateway_error_after_a_redirect_is_logged_too(stderr):
+    op = gateway_code("""
+async def op(client):
+    try:
+        await client.call_tool("cycle_state", {})
+    except Exception:
+        pass
+    raise KeyError("ZEBRAMARKER")
+""")["op"]
+    faulty = FaultyBackend(1)
+    faulty.faults["tools/call"] = Fault(status=307, headers={"Location": "/moved"})
+    client = BackendClient(parse_config(tomllib.loads(config_text(faulty.port))).backends["training"], b"\0" * 32)
+    try:
+        with pytest.raises(BackendRedirect):  # the caller sees what it saw before
+            await client._with_client(op, subject="a", scopes=[], request_id="r")
+    finally:
+        faulty.stop()
+    text = stderr.getvalue()
+    assert "ERROR mcp_gateway unexpected gateway error backend=training request=r error=KeyError\n" in text, text
+    assert re.search(r"^    at mcp_gateway\.fictional\.op:\d+$", text, re.M), text
+    assert "backend call failed backend=training request=r status=307 error=mcp_gateway.backend.BackendRedirect" in text
+    assert "ZEBRAMARKER" not in text and "/moved" not in text
+
+
+@pytest.mark.parametrize("failure", [BackendFailure, BackendTimeout, BackendRedirect])
+async def test_a_start_refused_by_a_gateway_error_says_so(tmp_path, monkeypatch, failure):
+    async def discover(self, request_id):
+        error = failure("ZEBRAMARKER")
+        error.by_gateway = True
+        raise error
+
+    monkeypatch.setattr(BackendClient, "discover", discover)
+    monkeypatch.setenv("GATEWAY_KEY_TRAINING", new_key())
+    path = tmp_path / "gateway.toml"
+    path.write_text(config_text(1), "utf-8")
+    with pytest.raises(StartupRefused) as refused:
+        await prepare(parse_args(["--config", str(path), *DEV_ARGS]))
+    redirect = ("backend 'training' cannot be used: its configured URL answers with a redirect. Configure the URL "
+                "that answers directly. Also, ") if failure is BackendRedirect else ""
+    assert str(refused.value) == (redirect + "the gateway failed while reading backend 'training': the error is in the gateway, "
+                                  "and the log shows where")
+    assert refused.value.code == EXIT_BACKEND
