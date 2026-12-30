@@ -599,7 +599,7 @@ async def test_an_unexpected_error_at_start_takes_down_only_its_own_backend(monk
         result = await caller.call_tool("other_search", {})
         assert not result.is_error and result.content[0].text == "done"
         result = await caller.call_tool("training_constraints", {})
-        assert result.is_error and NOTICE in result.content[0].text
+        assert result.is_error and result.content[1].text == f"Backend: training\n\n{NOTICE}"
     assert [name for name, _ in working.calls] == ["search"] and training.calls == []
 
 

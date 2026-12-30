@@ -214,6 +214,16 @@ def wait_until(ready: Callable[[], object], timeout: float = 20.0) -> None:
 
 QUICK_CHECKS = (0.3, 0.3, 60.0)
 
+# On Windows, asyncio itself writes this when the other side has already reset a connection that it closes.
+WINDOWS_RESET = re.compile(r"^\S+ ERROR asyncio base_events\.default_exception_handler:\d+ error=ConnectionResetError.*\n"
+                           r"  error ConnectionResetError.*\n    at asyncio\.events\._run:\d+\n"
+                           r"    at asyncio\.proactor_events\._call_connection_lost:\d+\n", re.M)
+
+
+def written(proc: Proc) -> str:
+    """What the gateway wrote on stderr, without that line of the platform."""
+    return WINDOWS_RESET.sub("", proc.err_path.read_text("utf-8", "replace"))
+
 
 async def assert_only_the_notice(proc: Proc, port: int, backend, state: str, reason: str) -> str:
     """The training backend is `state` since the start, for `reason`, and nothing else stopped.
@@ -226,7 +236,7 @@ async def assert_only_the_notice(proc: Proc, port: int, backend, state: str, rea
     at_start = len(backend.sent("server/discover"))
     # One more than two rounds: the second round, which is a repeated check, is over.
     wait_until(lambda: len(backend.sent("server/discover")) > 2 * at_start)
-    logged, checked = proc.err_path.read_text("utf-8", "replace"), len(backend.sent("server/discover"))
+    logged, checked = written(proc), len(backend.sent("server/discover"))
     async with Client(f"http://127.0.0.1:{port}/mcp", mode="auto") as client:
         shown = [client.instructions]
         assert NOTICE in client.instructions
@@ -246,7 +256,7 @@ async def assert_only_the_notice(proc: Proc, port: int, backend, state: str, rea
     assert (status, body) == (503, '{"status":"degraded","affected":1}')
     # Two more rounds: at least one whole check began and ended after `logged` was read.
     wait_until(lambda: len(backend.sent("server/discover")) > checked + 2 * at_start)
-    assert proc.err_path.read_text("utf-8", "replace") == logged
+    assert written(proc) == logged
     log = proc.output()
     lines = re.findall(r"^\S+ WARNING mcp_gateway backend is .*$", log, re.M)
     assert len(lines) == 1, log
