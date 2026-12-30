@@ -46,7 +46,8 @@ Starting without it is not enough. If its tools just disappear, the model sees a
 - Each backend has its own loop: 60 seconds after a good check, 15 after a failed one. A check is a complete read of the lists, with a limit of 10 seconds or the backend's own timeout, whichever is shorter. At start all backends are asked at the same time.
 - Every good check builds a new catalog, so a backend that never failed also gets its new descriptions, instructions and notes without a restart. Permissions come only from the configuration and do not change.
 - One immutable object holds the lists, the states and the protocol versions. It is replaced in one step, and a request keeps the one it began with.
-- An unexpected error inside a loop is logged, and the loop goes on with the old catalog.
+- An unexpected error while a backend is checked, also in the code that handles errors, counts as a failed check of that backend and of no other. The loop goes on. If no catalog can be built at all, the old one stays, and `/health/services` changes when no check finishes.
+- A log line that cannot be written is lost, and nothing else changes.
 - The log has one line for each change of state or of reason. The repeated checks of a backend that keeps failing are quiet, and this does not hide the failure of a real call.
 
 **Health.** `/health` says that the process answers, whatever the backends do, and the container uses only this one. `/health/services` answers 503 when a backend is not active, offers an undeclared scheme, or has had no finished check for 150 seconds. It gives a count and no names. On the private listener it needs the bearer.

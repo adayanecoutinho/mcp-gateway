@@ -178,17 +178,22 @@ class BackendClient:
                 failure = BackendRedirect(self.config.name)
             # The caller gets the same class either way: only the log and the start-up
             # message tell a gateway error from a backend failure.
-            failure.by_gateway = error is not None and safe_logging.raised_by_gateway(error)
             failure.status = auth.status
-            if error is not None:
-                failure.cause = safe_logging.error_types(error)
-                failure.code = safe_logging.only_code(error, MCPError)
+            try:
+                failure.by_gateway = error is not None and safe_logging.raised_by_gateway(error)
+                if error is not None:
+                    failure.cause = safe_logging.error_types(error)
+                    failure.code = safe_logging.only_code(error, MCPError)
+                if failure.by_gateway:
+                    failure.cause = safe_logging.cause(error)
+            except Exception as exc:  # noqa: BLE001 - an error in this code is an error of the gateway
+                error, failure.by_gateway, failure.cause = exc, True, safe_logging.UNCLASSIFIED
             if failure.by_gateway:
-                failure.cause += f" at {safe_logging.place(error)}"
-                safe_logging.unexpected_error(error, backend=self.config.name, request_id=request_id)
+                safe_logging.attempt(safe_logging.unexpected_error, error, backend=self.config.name,
+                                     request_id=request_id)
             if auth.redirected or not failure.by_gateway:
                 cause = failure if isinstance(failure, (BackendRedirect, BackendTimeout)) else error
-                safe_logging.backend_failed(self.config.name, request_id, cause, auth.status)
+                safe_logging.attempt(safe_logging.backend_failed, self.config.name, request_id, cause, auth.status)
         raise failure
 
     async def discover(self, request_id: str) -> BackendSnapshot:

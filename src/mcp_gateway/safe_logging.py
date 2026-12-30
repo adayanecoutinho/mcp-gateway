@@ -19,16 +19,19 @@ import sys
 import threading
 import traceback
 import warnings
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import TextIO
 
 LOGGER_NAME = "mcp_gateway"
 MAX_FRAMES = 30
 MAX_ERRORS = 10
 MAX_GROUP_MEMBERS = 1000
+
+UNCLASSIFIED = "an error that could not be classified"
 
 _logger = logging.getLogger(LOGGER_NAME)
 _call: ContextVar[tuple[str, str] | None] = ContextVar("mcp_gateway_backend_call", default=None)
@@ -120,6 +123,14 @@ def place(exc: BaseException) -> str:
     return "unknown"
 
 
+def cause(exc: BaseException) -> str:
+    """The types of an error of the gateway and its place. It never fails, because it runs while an error is handled."""
+    try:
+        return f"{error_types(exc)} at {place(exc)}"
+    except Exception:  # noqa: BLE001 - the state of a backend must not depend on this text
+        return UNCLASSIFIED
+
+
 def _describe(exc: BaseException) -> Iterator[str]:
     """Each error behind `exc` with its code locations, without recursion and up to a limit."""
     waiting, seen = [("error", exc)], set()
@@ -200,10 +211,22 @@ class _StderrHandler(logging.StreamHandler):
 
     def handleError(self, record: logging.LogRecord) -> None:  # noqa: N802 - the name logging calls
         """The default prints the record's message and arguments; this prints neither."""
-        try:
-            self.stream.write("mcp-gateway: a log line could not be written\n")
-        except Exception:  # noqa: BLE001, S110 - stderr is gone, so nothing can be reported
-            pass
+        _line_lost(self.stream)
+
+
+def _line_lost(stream: TextIO) -> None:
+    try:
+        stream.write("mcp-gateway: a log line could not be written\n")
+    except Exception:  # noqa: BLE001, S110 - stderr is gone, so nothing can be reported
+        pass
+
+
+def attempt(report: Callable[..., None], *args: object, **kwargs: object) -> None:
+    """Call one of the functions below. An error in it loses the line and changes nothing for the caller."""
+    try:
+        report(*args, **kwargs)
+    except Exception:  # noqa: BLE001 - the answer and the checks go on without the line
+        _line_lost(sys.stderr)
 
 
 def _log(level: int, text: str, *, exc: BaseException | None = None, **extra: object) -> None:
@@ -213,6 +236,11 @@ def _log(level: int, text: str, *, exc: BaseException | None = None, **extra: ob
 def backend_failed(backend: str, request_id: str, exc: BaseException, status: int | None = None) -> None:
     """One line for a failed backend call: backend, request, HTTP status if it answered, type of error."""
     _log(logging.WARNING, "backend call failed", backend_call=(backend, request_id), status=status, failure=exc)
+
+
+def check_failed(backend: str, request_id: str, reason: str) -> None:
+    """The first failed check of an active backend that did answer. `reason` follows the rule of `backend_state`."""
+    _log(logging.WARNING, f"backend check failed: {reason}", backend_call=(backend, request_id))
 
 
 def backend_state(backend: str, request_id: str, state: str, reason: str | None, status: int | None = None) -> None:

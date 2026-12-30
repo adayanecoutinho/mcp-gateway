@@ -100,13 +100,13 @@ prompts = []
 resource_schemes = []
 
 [backends.brain.unavailable]
-tool = "search"
+tool = "open_items"
 notice = """
 The knowledge base is unavailable or did not answer. Do not assume that nothing is \
-recorded: say that you could not check. Call brain_search the next time the subject comes \
-up in the conversation, not again in this same answer. This notice stops being valid when \
-brain_search answers without an error, but a notice inside that answer still holds. It \
-never means that a change should be sent again."""
+recorded: say that you could not check. Call brain_open_items the next time the subject \
+comes up in the conversation, not again in this same answer. This notice stops being \
+valid when brain_open_items answers without an error, but a notice inside that answer \
+still holds. It never means that a change should be sent again."""
 
 # The backend also has write tools, when it runs with --writable (its ADR 021). To
 # expose them, add the original names to `tools` together with this table: without

@@ -108,7 +108,7 @@ def one_backend(*steps) -> tuple[Services, Scripted]:
 
 
 async def check(services: Services, name: str = "training") -> None:
-    services._replace({name: await services._check(name)})
+    services._apply(name, *await services._check(name))
 
 
 def view(services: Services, client=None) -> ClientView:
@@ -212,6 +212,35 @@ def test_the_reason_names_a_gateway_error_and_its_place(failure, misfit, first):
     error = failure("ZEBRAMARKER")
     error.by_gateway, error.cause = True, "TypeError at mcp_gateway.assertion.sign:1"
     assert explain(error) == (first + error.cause, misfit)
+
+
+async def test_the_first_check_with_lists_that_do_not_fit_is_logged(log):
+    """The backend answers every request, so no failed call tells it; the state changes only at the second one."""
+    reason = "backend 'training' does not offer configured tools "
+    services, _ = one_backend(*(OFFERS[step] for step in "ok no_tool no_tool no_tool no_tool ok no_tool".split()))
+    await services.start()
+    assert log.getvalue() == ""
+    await check(services)
+    [line] = log.getvalue().splitlines()
+    assert services.catalog.states["training"] is ACTIVE and f"backend check failed: {reason}" in line
+    assert "backend=training request=" in line and MARKER not in line
+    await check(services)
+    assert services.catalog.states["training"] is ISOLATED
+    assert f"backend is isolated: {reason}" in log.getvalue().splitlines()[1]
+    for _ in range(2):
+        await check(services)
+    assert len(log.getvalue().splitlines()) == 2  # the same reason again: nothing
+    await check(services)
+    await check(services)
+    assert [" ".join(line.split()[3:6]) for line in log.getvalue().splitlines()[2:]] == [
+        "backend is active", "backend check failed:"]
+
+
+async def test_a_misfit_at_start_is_logged_once(log):
+    services, _ = one_backend(OFFERS["no_tool"])
+    await services.start()
+    await check(services)
+    assert len(log.getvalue().splitlines()) == 1 and "backend is isolated: " in log.getvalue()
 
 
 async def test_quiet_reaches_only_its_own_task(log):
@@ -435,6 +464,129 @@ async def test_an_error_inside_a_loop_is_logged_once_and_the_loop_goes_on(monkey
         assert await state(services) == (200, {"status": "ok", "affected": 0})
 
 
+def raising(*args, **kwargs):
+    raise RuntimeError(MARKER)
+
+
+# An error in the code that handles errors, or in the check itself: (where, name, what the backend does then).
+BROKEN = {
+    "explain": (services_module, "explain", "lost"),
+    "types": (safe_logging, "error_types", "raise"),
+    "place": (safe_logging, "place", "raise"),
+    "lists": (services_module, "check_snapshot", "ok"),
+    "check": (None, "", "raise"),
+    "backend_line": (safe_logging, "check_failed", "no_tool"),
+    "state_line": (safe_logging, "backend_state", "lost"),
+    "unexpected_line": (safe_logging, "unexpected_error", "raise"),
+}
+
+
+@pytest.mark.parametrize("case", BROKEN)
+async def test_an_error_while_an_error_is_handled_still_brings_the_notice(monkeypatch, quick, log, case):
+    module, name, then = BROKEN[case]
+    services, client = one_backend(offer())
+    await services.start()
+    assert MARKER in view(services).instructions()
+    original = getattr(module, name) if module else None
+    if module:
+        monkeypatch.setattr(module, name, raising)
+    client.steps = [RuntimeError(MARKER) if then == "raise" else OFFERS[then]]
+    async with services.lifespan(None):
+        await until(lambda: NOTICE in view(services).instructions())
+        assert MARKER not in view(services).instructions()  # the old section is gone
+        assert (await state(services))[0] == 503
+        count = client.discoveries
+        await until(lambda: client.discoveries > count + 2)  # the loop goes on
+        if module:
+            monkeypatch.setattr(module, name, original)
+        client.steps = [offer()]
+        await until(lambda: NOTICE not in view(services).instructions())
+        assert await state(services) == (200, {"status": "ok", "affected": 0})
+    assert MARKER not in log.getvalue()
+
+
+async def test_lists_that_break_the_catalog_count_as_a_failed_check(monkeypatch, quick, log):
+    services, client = one_backend(offer(), offer("Bad."))
+    await services.start()
+    real = services_module.build_catalog
+
+    def picky(config, snapshots, states):
+        if any(tool.description == "Bad." for snapshot in snapshots.values() for tool in snapshot.tools):
+            raise RuntimeError(MARKER)
+        return real(config, snapshots, states)
+
+    monkeypatch.setattr(services_module, "build_catalog", picky)
+    async with services.lifespan(None):
+        await until(lambda: services.catalog.states["training"] is DOWN)
+        assert NOTICE in view(services).instructions()
+        await until(lambda: client.discoveries > 6)
+    assert log.getvalue().count("unexpected gateway error") == 1
+    assert log.getvalue().count("backend is down: the error is in the gateway: RuntimeError at ") == 1
+
+
+@pytest.mark.parametrize("broken", ["discover", "catalog", "discover and log"])
+async def test_an_unexpected_error_at_start_takes_down_only_its_own_backend(monkeypatch, broken):
+    real = services_module.build_catalog
+
+    def picky(config, snapshots, states):
+        if "training" in snapshots:
+            raise RuntimeError(MARKER)
+        return real(config, snapshots, states)
+
+    if broken == "catalog":
+        monkeypatch.setattr(services_module, "build_catalog", picky)
+    if broken == "discover and log":
+        for name in ("unexpected_error", "backend_state", "error_types"):
+            monkeypatch.setattr(safe_logging, name, raising)
+    other = BackendSnapshot(instructions="Other section.", tools=[tool("search")])
+    config = settings(scopes=["training:read", "other:read"], tools=["training_constraints", "other_search"])
+    services = Services(config, {"training": Scripted(offer() if broken == "catalog" else RuntimeError(MARKER)),
+                                 "other": Scripted(other)})
+    await services.start()
+    assert services.catalog.states == {"training": UNSEEN, "other": ACTIVE}
+    text = view(services).instructions()
+    assert NOTICE in text and "Other section." in text and MARKER not in text
+
+
+async def test_a_check_does_not_hold_an_error_that_ends_the_process():
+    class Over(BaseException):
+        pass
+
+    async def over() -> BackendSnapshot:
+        raise Over
+
+    services, _ = one_backend(offer(), over)
+    await services.start()
+    with pytest.raises(Over):
+        await services._check("training")
+
+
+@pytest.mark.parametrize("name", ["raised_by_gateway", "error_types", "only_code", "backend_failed",
+                                  "unexpected_error"])
+async def test_a_call_answers_when_its_error_cannot_be_classified_or_logged(monkeypatch, name):
+    """The real client: the class of the failure and the answer stay the same."""
+    faulty = FaultyBackend(1)
+    faulty.faults["tools/call"] = Fault(503)
+    config = parse_config(tomllib.loads(config_text(faulty.port)))
+    client = BackendClient(config.backends["training"], b"\0" * 32)
+    services = Services(config, {"training": Scripted(offer())})
+    await services.start()
+    monkeypatch.setattr(safe_logging, name, raising)
+    if name == "unexpected_error":  # it is used only for an error of the gateway
+        monkeypatch.setattr(safe_logging, "raised_by_gateway", lambda error: True)
+    try:
+        with pytest.raises(BackendFailure) as caught:
+            await client.call_tool("cycle_state", {}, subject="a", scopes=[], request_id="1", version="2026-07-28")
+        assert caught.value.status == 503 and MARKER not in caught.value.cause
+        server = build_server(lambda ctx: view(services), {"training": client}, "Fictional.")
+        async with Client(server, mode="auto") as caller:
+            result = await caller.call_tool("training_cycle_state", {})
+    finally:
+        faulty.stop()
+    assert result.is_error and result.content[0].text.startswith("Não sei se a ação foi concluída.")
+    assert result.content[1].text == f"Backend: training\n\n{NOTICE}"
+
+
 async def test_a_stuck_loop_changes_the_health_answer(monkeypatch, quick):
     services, client = one_backend(offer(), anyio.sleep_forever)
     monkeypatch.setattr(services_module, "STALE_SECONDS", 0.3)
@@ -565,3 +717,5 @@ def test_the_notices_of_the_examples_say_what_they_must(path):
         assert f"when {public} answers without an error" in notice and "answer still holds" in notice
         assert not re.search(r"try again|retry|repeat", notice, re.I)
     assert next(iter(config.backends)) == "training"
+    if "brain" in config.backends:  # its search needs an argument, and a notice tool must not
+        assert config.backends["brain"].notice_tool == "open_items"

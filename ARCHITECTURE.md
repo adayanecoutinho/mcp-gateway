@@ -275,7 +275,7 @@ The gateway never sees a GitHub password. It keeps codes, tokens and client secr
 - **A failed call is not sent again.** After a timeout, a lost connection, an error status, a broken answer or a redirect, the gateway does not repeat the call. It follows no redirect, in a call, in a list or at start. In protocol revision 2026-07-28, two answers make the SDK send the call again: a refusal because the headers do not match the tool's schema (sent once more), and an "input required" answer that carries at most a state and requests nothing (sent again up to 10 times). When such an answer requests real input, such as a question to the user, the gateway has none to give, so the call fails and is not sent again.
 - **Coexistence.** The gateway has its own issuer, resource, token store and clients. A token issued by another service is refused, and the other way around.
 - **No silent collisions.** The gateway refuses to start if two public names or two declared resource URI schemes collide. A backend that offers the scheme of another one is isolated.
-- **No silent absence.** While a backend is down, a fixed notice takes the place of its instructions, one of its tools stays listed with that notice, and every failed call carries it. The other backends go on. A client that cannot use the backend sees nothing of this.
+- **No silent absence.** While a backend is down, a fixed notice takes the place of its instructions, one of its tools stays listed with that notice, and every failed call carries it. The one exception is a call that the backend itself refused as invalid (JSON-RPC `INVALID_PARAMS`), which proves that it is up. The other backends go on. A client that cannot use the backend sees nothing of this.
 
 ## Threats
 

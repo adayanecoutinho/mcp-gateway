@@ -126,7 +126,7 @@ def build_server(resolve_view: ViewResolver, backends: dict[str, BackendClient],
             message = f"Backend error (request {request_id})"
             notice = not _answered_no(exc)
             if not isinstance(exc, BackendError):  # the backend client has logged those
-                safe_logging.unexpected_error(exc, backend=backend, request_id=request_id)
+                safe_logging.attempt(safe_logging.unexpected_error, exc, backend=backend, request_id=request_id)
         finally:
             audit.record(event="mcp.call", client_id=view.client_id, backend=backend, method=method, tool=tool,
                          outcome=outcome, duration_ms=_elapsed_ms(started), request_id=request_id)

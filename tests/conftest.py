@@ -219,12 +219,14 @@ async def assert_only_the_notice(proc: Proc, port: int, backend, state: str, rea
     """The training backend is `state` since the start, for `reason`, and nothing else stopped.
 
     `backend` is the `FaultyBackend` in front of it. Returns all that the gateway
-    showed, to clients and in the log, after at least one repeated check.
+    showed, to clients and in the log, after at least one repeated check. The checks
+    that repeat the same failure write nothing on stderr, not only no state line.
     """
     wait_for_health(port, proc)
     at_start = len(backend.sent("server/discover"))
     # One more than two rounds: the second round, which is a repeated check, is over.
     wait_until(lambda: len(backend.sent("server/discover")) > 2 * at_start)
+    logged, checked = proc.err_path.read_text("utf-8", "replace"), len(backend.sent("server/discover"))
     async with Client(f"http://127.0.0.1:{port}/mcp", mode="auto") as client:
         shown = [client.instructions]
         assert NOTICE in client.instructions
@@ -242,9 +244,14 @@ async def assert_only_the_notice(proc: Proc, port: int, backend, state: str, rea
         assert response.status == 200
     status, body = services_health(port)
     assert (status, body) == (503, '{"status":"degraded","affected":1}')
+    # Two more rounds: at least one whole check began and ended after `logged` was read.
+    wait_until(lambda: len(backend.sent("server/discover")) > checked + 2 * at_start)
+    assert proc.err_path.read_text("utf-8", "replace") == logged
     log = proc.output()
     lines = re.findall(r"^\S+ WARNING mcp_gateway backend is .*$", log, re.M)
-    assert len(lines) == 1, log  # the repeated checks are quiet
+    assert len(lines) == 1, log
+    # The failure itself was told once: the lines about this backend come from one check only.
+    assert len(set(re.findall(r"backend=training request=([0-9a-f]{32})", proc.err_path.read_text("utf-8")))) == 1, log
     assert re.search(rf"backend is {state}: {reason} backend=training request=[0-9a-f]{{32}}( status=\d+)?$", lines[0]), log
     return "\n".join([*shown, *(tool.model_dump_json() for tool in listed), body, log])
 
