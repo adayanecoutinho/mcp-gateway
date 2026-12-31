@@ -111,7 +111,9 @@ def build_mcp(review: ReviewClient) -> MCPServer:
                         Field(description="expense or income, as the owner confirmed.")] = None,
         purchaseDate: Annotated[str | None,  # noqa: N803
                                 Field(description="Purchase date YYYY-MM-DD, only when the owner gave it; "
-                                                  "for a capture the bridge reports as dados_incompletos.")] = None,
+                                                  "for a capture the bridge reports as dados_incompletos. "
+                                                  "The bridge may still refuse it, and refuses a date "
+                                                  "different from the one it already has.")] = None,
     ) -> str:
         try:
             await review.confirm(id, categoryName, type, purchaseDate)

@@ -50,14 +50,19 @@ REASONS = {
     "valor_fora_da_faixa": "valor fora da faixa",
     "limite_diario": "limite diário atingido",
     "pronta_para_confirmar": "pronta para confirmar",
-    "dados_incompletos": "dados incompletos (falta a data da compra ou o sinal de estorno)",
+    "dados_incompletos": "a ponte não tem certeza de algum dado (data, estorno, valor em reais) ou a "
+                         "captura voltou para a fila e ainda não foi conferida com o banco: confira "
+                         "valor, data e fatura no banco; o chat não mostra a fatura que a ponte vai "
+                         "gravar: se algo não bater ou houver dúvida, confirme na tela da V2, não "
+                         "pelo chat",
     "reembolso_ou_recebimento": "parece reembolso ou dinheiro recebido",
     "parcelamento": "compra parcelada",
     "lancamento_ja_registrado": "já existe lançamento igual",
     "duplicata_na_fila": "parece duplicada na fila",
     "destino_ambiguo": "combina com mais de um cartão ou conta",
     "copias_divergentes": "a mesma compra chegou com dados diferentes: confira valor, data e fatura "
-                          "no banco; se algo não bater, confirme na tela da V2, não pelo chat",
+                          "no banco; o chat não mostra a fatura que a ponte vai gravar: se algo não "
+                          "bater ou houver dúvida, confirme na tela da V2, não pelo chat",
     "valor_em_reais_ausente": "lançamento em outra moeda, sem o valor em reais (pode ser compra ou estorno)",
 }
 # These reasons have their own text for a null amount, which the bridge sends when the
@@ -67,6 +72,7 @@ REASONS = {
 NULL_AMOUNT_TEXT = {
     "valor_em_reais_ausente": "sem valor em reais",
     "copias_divergentes": "valor a conferir",
+    "dados_incompletos": "valor em reais não comprovado",
 }
 V2_ERROR_PREFIX = "erro_v2:"
 # A V2 code is shown after the prefix only when it matches this; otherwise only the prefix message.
@@ -99,6 +105,8 @@ MSG_UNKNOWN_OUTCOME = ("Não sei se a ação foi gravada: a ponte não respondeu
 MSG_CREDENTIAL = "A API de revisão recusou a credencial do backend financas."
 MSG_NOT_FOUND = "Captura não encontrada ou já revisada."
 MSG_CONFLICT = "A captura já foi revisada."
+# A 409 with an unknown code, no code or an unreadable body: the capture may still be pending.
+MSG_CONFLICT_UNKNOWN = "A ponte recusou por conflito. Confira na lista se a captura continua pendente."
 MSG_REFUSED = "A API de revisão recusou os campos enviados."
 MSG_UNEXPECTED = "A API de revisão deu uma resposta inesperada."
 MSG_BAD_ID = "Id de captura inválido."
@@ -125,7 +133,14 @@ ERROR_CODES = {
     "captura_nao_pendente": MSG_CONFLICT,
     "possivel_duplicata": "A V2 achou um lançamento parecido: parece duplicata. Confira na V2.",
     "dados_incompletos": "Falta a data da compra ou o sinal de estorno. Se a dona souber a data da "
-                         "compra, confirme de novo com purchaseDate (AAAA-MM-DD); senão, confirme na V2.",
+                         "compra, confirme de novo com purchaseDate (AAAA-MM-DD); senão, confirme na "
+                         "V2. Se for parcela, confirme na tela da V2, conferindo a fatura.",
+    "data_ja_registrada": "Nada foi confirmado: a captura continua pendente. A ponte já tem a data "
+                          "desta compra, e a data enviada é diferente. Confira data e valor no banco. "
+                          "O chat não mostra a fatura que a ponte vai gravar. Se data e valor baterem "
+                          "com a lista e não houver dúvida sobre a fatura, confirme sem purchaseDate, "
+                          "com novo sim da dona; se algo não bater ou houver dúvida, confirme na tela "
+                          "da V2 com os dados certos.",
     # The bridge's confirm body has no field to pick the card, so the owner picks it in V2.
     "destino_ambiguo": "A captura combina com mais de um cartão ou conta mapeado na ponte, e o confirm "
                        "da ponte não aceita escolher o cartão. Peça à dona que escolha o cartão e "
@@ -167,7 +182,7 @@ def check_date(value: str) -> str:
 
 def error_message(status: int, payload: object) -> str:
     """Fixed message for a 400 or 409 from its error code; generic when the code is unknown."""
-    generic = MSG_CONFLICT if status == 409 else MSG_REFUSED
+    generic = MSG_CONFLICT_UNKNOWN if status == 409 else MSG_REFUSED
     code = payload.get("error") if isinstance(payload, dict) else None
     if not isinstance(code, str):
         return generic
@@ -316,7 +331,7 @@ def money(amount: object) -> str:
 
 
 def amount_text(amount: object, reason: object) -> str:
-    """`money`, except a null amount the bridge sends on purpose for two reasons."""
+    """`money`, except a null amount for the reasons in NULL_AMOUNT_TEXT."""
     if amount is None and isinstance(reason, str) and reason in NULL_AMOUNT_TEXT:
         return NULL_AMOUNT_TEXT[reason]
     return money(amount)
