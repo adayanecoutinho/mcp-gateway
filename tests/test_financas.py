@@ -69,6 +69,14 @@ tools = ["financas_pending_review", "financas_confirm_capture", "financas_discar
 """
 
 
+DATE_ALREADY_RECORDED = (
+    "Nada foi confirmado: a captura continua pendente. A ponte já tem a data desta compra, e a data "
+    "enviada é diferente. Confira a data no banco. Se a data da lista estiver certa, confirme sem "
+    "purchaseDate, com novo sim da dona; se estiver errada, confirme na tela da V2 com a data certa."
+)
+CONFLICT_UNKNOWN = "A ponte recusou por conflito. Confira na lista se a captura continua pendente."
+
+
 # --- the adapter alone ---------------------------------------------------------
 
 @pytest.mark.parametrize("code, text", [
@@ -80,7 +88,9 @@ tools = ["financas_pending_review", "financas_confirm_capture", "financas_discar
     ("valor_fora_da_faixa", "valor fora da faixa"),
     ("limite_diario", "limite diário atingido"),
     ("pronta_para_confirmar", "pronta para confirmar"),
-    ("dados_incompletos", "dados incompletos (falta a data da compra ou o sinal de estorno)"),
+    ("dados_incompletos",
+     ("a ponte não tem certeza de algum dado (data, estorno, valor em reais) ou a captura voltou "
+      "para a fila e ainda não foi conferida com o banco: confira valor, data e fatura no banco")),
     ("reembolso_ou_recebimento", "parece reembolso ou dinheiro recebido"),
     ("parcelamento", "compra parcelada"),
     ("lancamento_ja_registrado", "já existe lançamento igual"),
@@ -290,7 +300,7 @@ async def test_client_follows_the_contract(fake_api):
 @pytest.mark.anyio
 @pytest.mark.parametrize("status, message", [
     (401, review_api.MSG_CREDENTIAL), (403, review_api.MSG_CREDENTIAL), (404, review_api.MSG_NOT_FOUND),
-    (409, review_api.MSG_CONFLICT), (400, review_api.MSG_REFUSED), (422, review_api.MSG_REFUSED),
+    (409, CONFLICT_UNKNOWN), (400, review_api.MSG_REFUSED), (422, review_api.MSG_REFUSED),
     (500, UNKNOWN_OUTCOME),
     (418, review_api.MSG_UNEXPECTED),
 ])
@@ -322,7 +332,7 @@ async def test_api_errors_become_fixed_messages(fake_api, status, message):
     (409, "erro_v2:lancamentos_indisponiveis", "A captura segue pendente"),
     (409, "erro_v2:", "A V2 recusou a confirmação"),
     (400, "codigo_novo SECRETBODYMARKER", review_api.MSG_REFUSED),
-    (409, "codigo_novo", review_api.MSG_CONFLICT),
+    (409, "codigo_novo", CONFLICT_UNKNOWN),
 ])
 async def test_bridge_error_codes_become_fixed_messages(fake_api, status, code, expected):
     fake_api.errors[("POST", "/review/cap-0001/confirm")] = (status, code)
@@ -344,7 +354,7 @@ def test_ambiguous_card_message_says_why_the_card_cannot_be_picked_here():
 def test_new_reason_codes_are_not_error_codes_for_the_generic_fallback():
     for code in ("reembolso_ou_recebimento", "parcelamento", "lancamento_ja_registrado",
                  "duplicata_na_fila"):
-        assert review_api.error_message(409, {"error": code}) == review_api.MSG_CONFLICT
+        assert review_api.error_message(409, {"error": code}) == CONFLICT_UNKNOWN
         assert review_api.error_message(400, {"error": code}) == review_api.MSG_REFUSED
 
 
@@ -357,6 +367,70 @@ def test_bridge_v2_codes_have_fixed_text_and_other_v2_codes_keep_the_generic_one
     assert review_api.error_message(409, {"error": "erro_v2:outro_codigo"}) == (
         f"{review_api.MSG_V2_REFUSED} Código: outro_codigo.")
     assert review_api.reason_text("erro_v2:outro_codigo") == "erro da V2 outro_codigo"
+
+
+def test_the_four_new_texts_are_exact():
+    assert review_api.error_message(409, {"error": "data_ja_registrada"}) == DATE_ALREADY_RECORDED
+    assert review_api.reason_text("dados_incompletos") == (
+        "a ponte não tem certeza de algum dado (data, estorno, valor em reais) ou a captura voltou "
+        "para a fila e ainda não foi conferida com o banco: confira valor, data e fatura no banco")
+    assert review_api.NULL_AMOUNT_TEXT.get("dados_incompletos") == "valor em reais não comprovado"
+    assert review_api.error_message(409, {"error": "codigo_novo"}) == CONFLICT_UNKNOWN
+
+
+def test_capture_not_pending_still_says_already_reviewed():
+    assert review_api.error_message(409, {"error": "captura_nao_pendente"}) == "A captura já foi revisada."
+    assert review_api.MSG_CONFLICT == "A captura já foi revisada."
+
+
+def test_the_refusal_dados_incompletos_keeps_its_text():
+    assert review_api.error_message(409, {"error": "dados_incompletos"}) == (
+        "Falta a data da compra ou o sinal de estorno. Se a dona souber a data da compra, confirme de "
+        "novo com purchaseDate (AAAA-MM-DD); senão, confirme na V2.")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("spoil", [
+    {"errors": (409, "codigo_novo_SECRETBODYMARKER")},
+    {"broken": (409, b'{"message": "SECRETBODYMARKER"}')},
+    {"broken": (409, b"<html>SECRETBODYMARKER</html>")},
+    {"broken": (409, b"")},
+])
+async def test_an_unknown_409_says_conflict_and_never_echoes_the_body(fake_api, spoil):
+    key = ("POST", "/review/cap-0001/confirm")
+    if "errors" in spoil:
+        fake_api.errors[key] = spoil["errors"]
+    else:
+        fake_api.broken[key] = spoil["broken"]
+    client = ReviewClient(ReviewSettings(fake_api.url, fake_api.token))
+    with pytest.raises(ReviewError) as caught:
+        await client.confirm("cap-0001")
+    message = str(caught.value)
+    assert message == CONFLICT_UNKNOWN
+    assert "SECRETBODYMARKER" not in message and "codigo_novo" not in message
+    assert "já foi revisada" not in message
+
+
+@pytest.mark.anyio
+async def test_date_already_recorded_comes_through_the_client(fake_api):
+    fake_api.errors[("POST", "/review/cap-0001/confirm")] = (409, "data_ja_registrada")
+    client = ReviewClient(ReviewSettings(fake_api.url, fake_api.token))
+    with pytest.raises(ReviewError) as caught:
+        await client.confirm("cap-0001", purchase_date="2026-12-01")
+    assert str(caught.value) == DATE_ALREADY_RECORDED
+
+
+@pytest.mark.parametrize("amount, reason, value", [
+    (None, "dados_incompletos", "valor em reais não comprovado"),
+    (45.9, "dados_incompletos", "R$ 45,90"),
+    (None, "comerciante_novo", "valor ilegível"),
+    (None, "erro_v2:confirmacao_sem_resposta", "valor ilegível"),
+])
+def test_null_amount_with_dados_incompletos_has_its_own_text(amount, reason, value):
+    item = {"id": "cap-0097", "date": "2026-12-20", "merchant": "Loja Fictícia", "amount": amount,
+            "card": None, "suggestedCategory": None, "reason": reason}
+    line = review_api.format_pending([item]).splitlines()[1]
+    assert f"| {value} |" in line
 
 
 def test_v2_code_is_translated_or_shown_only_when_it_matches_the_pattern():
@@ -373,7 +447,7 @@ def test_v2_code_is_translated_or_shown_only_when_it_matches_the_pattern():
         assert review_api.error_message(409, {"error": hidden}) == review_api.MSG_V2_REFUSED
     for payload in (None, [], {"error": 1}, {"message": "x"}):
         assert review_api.error_message(400, payload) == review_api.MSG_REFUSED
-        assert review_api.error_message(409, payload) == review_api.MSG_CONFLICT
+        assert review_api.error_message(409, payload) == CONFLICT_UNKNOWN
 
 
 @pytest.mark.anyio
@@ -503,7 +577,7 @@ async def test_the_pending_list_keeps_its_messages(fake_api, broken, expected):
 @pytest.mark.parametrize("action", WRITES)
 @pytest.mark.parametrize("status, expected", [
     (400, review_api.MSG_REFUSED), (401, review_api.MSG_CREDENTIAL), (403, review_api.MSG_CREDENTIAL),
-    (404, review_api.MSG_NOT_FOUND), (409, review_api.MSG_CONFLICT), (422, review_api.MSG_REFUSED),
+    (404, review_api.MSG_NOT_FOUND), (409, CONFLICT_UNKNOWN), (422, review_api.MSG_REFUSED),
 ])
 async def test_an_explicit_refusal_of_a_write_keeps_its_message(fake_api, action, status, expected):
     fake_api.statuses[("POST", f"/review/cap-0001/{action}")] = status
