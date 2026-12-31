@@ -56,6 +56,17 @@ REASONS = {
     "lancamento_ja_registrado": "já existe lançamento igual",
     "duplicata_na_fila": "parece duplicada na fila",
     "destino_ambiguo": "combina com mais de um cartão ou conta",
+    "copias_divergentes": "a mesma compra chegou com dados diferentes: confira valor, data e fatura "
+                          "no banco; se algo não bater, confirme na tela da V2, não pelo chat",
+    "valor_em_reais_ausente": "lançamento em outra moeda, sem o valor em reais (pode ser compra ou estorno)",
+}
+# These reasons have their own text for a null amount, which the bridge sends when the
+# number is not known to be in reais. Other reasons can also come with a null amount
+# (erro_v2:confirmacao_sem_resposta, for one); a null or bad amount with any other
+# reason stays "valor ilegível".
+NULL_AMOUNT_TEXT = {
+    "valor_em_reais_ausente": "sem valor em reais",
+    "copias_divergentes": "valor a conferir",
 }
 V2_ERROR_PREFIX = "erro_v2:"
 # A V2 code is shown after the prefix only when it matches this; otherwise only the prefix message.
@@ -103,7 +114,12 @@ ERROR_CODES = {
                         "ou receita (type income).",
     "categoria_obrigatoria": "A ponte precisa da categoria: informe categoryName.",
     "cartao_sem_mapa": "O cartão desta captura não está mapeado na ponte. Confirme na V2.",
-    "captura_sem_valor_ou_nome": "A captura não tem valor ou nome. Revise na V2.",
+    "captura_sem_valor_ou_nome": "A captura não tem valor ou nome que a ponte possa confirmar. Se o "
+                                 "lançamento é real, confirme na tela da V2 com o valor exato em reais "
+                                 "que o banco mostra, sem somar IOF cobrado em separado. Troque o "
+                                 "número que já aparecer na tela, complete o nome se faltar e confira "
+                                 "a data, a fatura e se é estorno. Não descarte só por causa desta "
+                                 "recusa: o descarte deixa o lançamento fora das contas.",
     "data_da_compra_invalida": "A ponte recusou a data da compra: purchaseDate deve estar no formato "
                                "AAAA-MM-DD, não pode ser futura nem anterior ao início da sincronização.",
     "captura_nao_pendente": MSG_CONFLICT,
@@ -299,6 +315,13 @@ def money(amount: object) -> str:
     return f"-R$ {text}" if amount < 0 else f"R$ {text}"
 
 
+def amount_text(amount: object, reason: object) -> str:
+    """`money`, except a null amount the bridge sends on purpose for two reasons."""
+    if amount is None and isinstance(reason, str) and reason in NULL_AMOUNT_TEXT:
+        return NULL_AMOUNT_TEXT[reason]
+    return money(amount)
+
+
 def _optional(value: object, label: str, missing: str, limit: int) -> str:
     text = clean_text(value, limit)
     return missing if text == "-" else f'{label} "{text}"'
@@ -317,7 +340,7 @@ def format_pending(items: list[Mapping]) -> str:
     for item in shown:
         lines.append(
             f"- id {clean_text(item.get('id'), 128)} | data {clean_text(item.get('date'), 20)} | "
-            f"comerciante \"{clean_text(item.get('merchant'))}\" | {money(item.get('amount'))} | "
+            f"comerciante \"{clean_text(item.get('merchant'))}\" | {amount_text(item.get('amount'), item.get('reason'))} | "
             f"{_optional(item.get('card'), 'cartão', 'cartão desconhecido', 60)} | "
             f"{_optional(item.get('suggestedCategory'), 'categoria sugerida', 'sem categoria sugerida', 80)} | "
             f"motivo: {reason_text(item.get('reason'))}"
