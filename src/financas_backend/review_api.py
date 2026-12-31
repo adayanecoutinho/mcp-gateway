@@ -52,15 +52,17 @@ REASONS = {
     "pronta_para_confirmar": "pronta para confirmar",
     "dados_incompletos": "a ponte não tem certeza de algum dado (data, estorno, valor em reais) ou a "
                          "captura voltou para a fila e ainda não foi conferida com o banco: confira "
-                         "valor, data e fatura no banco; se algo não bater, confirme na tela da V2, "
-                         "não pelo chat",
+                         "valor, data e fatura no banco; o chat não mostra a fatura que a ponte vai "
+                         "gravar: se algo não bater ou houver dúvida, confirme na tela da V2, não "
+                         "pelo chat",
     "reembolso_ou_recebimento": "parece reembolso ou dinheiro recebido",
     "parcelamento": "compra parcelada",
     "lancamento_ja_registrado": "já existe lançamento igual",
     "duplicata_na_fila": "parece duplicada na fila",
     "destino_ambiguo": "combina com mais de um cartão ou conta",
     "copias_divergentes": "a mesma compra chegou com dados diferentes: confira valor, data e fatura "
-                          "no banco; se algo não bater, confirme na tela da V2, não pelo chat",
+                          "no banco; o chat não mostra a fatura que a ponte vai gravar: se algo não "
+                          "bater ou houver dúvida, confirme na tela da V2, não pelo chat",
     "valor_em_reais_ausente": "lançamento em outra moeda, sem o valor em reais (pode ser compra ou estorno)",
 }
 # These reasons have their own text for a null amount, which the bridge sends when the
@@ -131,11 +133,14 @@ ERROR_CODES = {
     "captura_nao_pendente": MSG_CONFLICT,
     "possivel_duplicata": "A V2 achou um lançamento parecido: parece duplicata. Confira na V2.",
     "dados_incompletos": "Falta a data da compra ou o sinal de estorno. Se a dona souber a data da "
-                         "compra, confirme de novo com purchaseDate (AAAA-MM-DD); senão, confirme na V2.",
-    "data_ja_registrada": "Nada foi confirmado: a captura continua pendente. A ponte já tem a data desta "
-                          "compra, e a data enviada é diferente. Confira data, valor e fatura no banco. "
-                          "Se tudo bater com a lista e a V2, confirme sem purchaseDate, com novo sim da "
-                          "dona; se algo não bater, confirme na tela da V2 com os dados certos.",
+                         "compra, confirme de novo com purchaseDate (AAAA-MM-DD); senão, confirme na "
+                         "V2. Se for parcela, confirme na tela da V2, conferindo a fatura.",
+    "data_ja_registrada": "Nada foi confirmado: a captura continua pendente. A ponte já tem a data "
+                          "desta compra, e a data enviada é diferente. Confira data e valor no banco. "
+                          "O chat não mostra a fatura que a ponte vai gravar. Se data e valor baterem "
+                          "com a lista e não houver dúvida sobre a fatura, confirme sem purchaseDate, "
+                          "com novo sim da dona; se algo não bater ou houver dúvida, confirme na tela "
+                          "da V2 com os dados certos.",
     # The bridge's confirm body has no field to pick the card, so the owner picks it in V2.
     "destino_ambiguo": "A captura combina com mais de um cartão ou conta mapeado na ponte, e o confirm "
                        "da ponte não aceita escolher o cartão. Peça à dona que escolha o cartão e "

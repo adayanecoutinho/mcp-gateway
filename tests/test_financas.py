@@ -70,10 +70,27 @@ tools = ["financas_pending_review", "financas_confirm_capture", "financas_discar
 
 
 DATE_ALREADY_RECORDED = (
-    "Nada foi confirmado: a captura continua pendente. A ponte já tem a data desta compra, e a data "
-    "enviada é diferente. Confira data, valor e fatura no banco. Se tudo bater com a lista e a V2, "
-    "confirme sem purchaseDate, com novo sim da dona; se algo não bater, confirme na tela da V2 com os "
-    "dados certos."
+    "Nada foi confirmado: a captura continua pendente. A ponte já tem a data desta compra, e a "
+    "data enviada é diferente. Confira data e valor no banco. O chat não mostra a fatura que a "
+    "ponte vai gravar. Se data e valor baterem com a lista e não houver dúvida sobre a fatura, "
+    "confirme sem purchaseDate, com novo sim da dona; se algo não bater ou houver dúvida, "
+    "confirme na tela da V2 com os dados certos."
+)
+DI_REASON = (
+    "a ponte não tem certeza de algum dado (data, estorno, valor em reais) ou a captura voltou "
+    "para a fila e ainda não foi conferida com o banco: confira valor, data e fatura no banco; o "
+    "chat não mostra a fatura que a ponte vai gravar: se algo não bater ou houver dúvida, "
+    "confirme na tela da V2, não pelo chat"
+)
+CD_REASON = (
+    "a mesma compra chegou com dados diferentes: confira valor, data e fatura no banco; o chat "
+    "não mostra a fatura que a ponte vai gravar: se algo não bater ou houver dúvida, confirme na "
+    "tela da V2, não pelo chat"
+)
+DI_REFUSAL = (
+    "Falta a data da compra ou o sinal de estorno. Se a dona souber a data da compra, confirme de "
+    "novo com purchaseDate (AAAA-MM-DD); senão, confirme na V2. Se for parcela, confirme na tela "
+    "da V2, conferindo a fatura."
 )
 CONFLICT_UNKNOWN = "A ponte recusou por conflito. Confira na lista se a captura continua pendente."
 
@@ -89,10 +106,7 @@ CONFLICT_UNKNOWN = "A ponte recusou por conflito. Confira na lista se a captura 
     ("valor_fora_da_faixa", "valor fora da faixa"),
     ("limite_diario", "limite diário atingido"),
     ("pronta_para_confirmar", "pronta para confirmar"),
-    ("dados_incompletos",
-     ("a ponte não tem certeza de algum dado (data, estorno, valor em reais) ou a captura voltou "
-      "para a fila e ainda não foi conferida com o banco: confira valor, data e fatura no banco; se "
-      "algo não bater, confirme na tela da V2, não pelo chat")),
+    ("dados_incompletos", DI_REASON),
     ("reembolso_ou_recebimento", "parece reembolso ou dinheiro recebido"),
     ("parcelamento", "compra parcelada"),
     ("lancamento_ja_registrado", "já existe lançamento igual"),
@@ -109,7 +123,7 @@ CONFLICT_UNKNOWN = "A ponte recusou por conflito. Confira na lista se a captura 
     ("erro_v2:CARD_LIMIT_EXCEEDED", "erro da V2: limite do cartão excedido"),
     ("erro_v2:", "erro da V2"),
     ("motivo_novo", "motivo_novo"),
-    ("copias_divergentes", "a mesma compra chegou com dados diferentes: confira valor, data e fatura no banco; se algo não bater, confirme na tela da V2, não pelo chat"),
+    ("copias_divergentes", CD_REASON),
     ("valor_em_reais_ausente", "lançamento em outra moeda, sem o valor em reais (pode ser compra ou estorno)"),
     ("linha\nquebrada", "linha quebrada"),
     (None, "-"),
@@ -136,9 +150,9 @@ def _pending_line(amount, reason, merchant="Loja Fictícia"):
 
 @pytest.mark.parametrize("amount, reason, value, motive", [
     (None, "valor_em_reais_ausente", "sem valor em reais", "lançamento em outra moeda, sem o valor em reais (pode ser compra ou estorno)"),
-    (None, "copias_divergentes", "valor a conferir", "a mesma compra chegou com dados diferentes: confira valor, data e fatura no banco; se algo não bater, confirme na tela da V2, não pelo chat"),
+    (None, "copias_divergentes", "valor a conferir", CD_REASON),
     (45.9, "valor_em_reais_ausente", "R$ 45,90", "lançamento em outra moeda, sem o valor em reais (pode ser compra ou estorno)"),
-    (45.9, "copias_divergentes", "R$ 45,90", "a mesma compra chegou com dados diferentes: confira valor, data e fatura no banco; se algo não bater, confirme na tela da V2, não pelo chat"),
+    (45.9, "copias_divergentes", "R$ 45,90", CD_REASON),
 ])
 def test_foreign_currency_and_divergent_copies_show_their_own_value_text(amount, reason, value, motive):
     line = _pending_line(amount, reason)
@@ -373,10 +387,7 @@ def test_bridge_v2_codes_have_fixed_text_and_other_v2_codes_keep_the_generic_one
 
 def test_the_four_new_texts_are_exact():
     assert review_api.error_message(409, {"error": "data_ja_registrada"}) == DATE_ALREADY_RECORDED
-    assert review_api.reason_text("dados_incompletos") == (
-        "a ponte não tem certeza de algum dado (data, estorno, valor em reais) ou a captura voltou "
-        "para a fila e ainda não foi conferida com o banco: confira valor, data e fatura no banco; se "
-        "algo não bater, confirme na tela da V2, não pelo chat")
+    assert review_api.reason_text("dados_incompletos") == DI_REASON
     assert review_api.NULL_AMOUNT_TEXT.get("dados_incompletos") == "valor em reais não comprovado"
     assert review_api.error_message(409, {"error": "codigo_novo"}) == CONFLICT_UNKNOWN
 
@@ -386,10 +397,15 @@ def test_capture_not_pending_still_says_already_reviewed():
     assert review_api.MSG_CONFLICT == "A captura já foi revisada."
 
 
-def test_the_refusal_dados_incompletos_keeps_its_text():
-    assert review_api.error_message(409, {"error": "dados_incompletos"}) == (
-        "Falta a data da compra ou o sinal de estorno. Se a dona souber a data da compra, confirme de "
-        "novo com purchaseDate (AAAA-MM-DD); senão, confirme na V2.")
+def test_the_refusal_dados_incompletos_sends_installments_to_the_v2_screen():
+    assert review_api.error_message(409, {"error": "dados_incompletos"}) == DI_REFUSAL
+    assert DI_REFUSAL.endswith(" Se for parcela, confirme na tela da V2, conferindo a fatura.")
+
+
+def test_texts_that_mention_the_invoice_say_the_chat_does_not_show_it():
+    for text in (DI_REASON, CD_REASON, DATE_ALREADY_RECORDED):
+        assert "o chat não mostra a fatura que a ponte vai gravar" in text.lower()
+        assert "houver dúvida" in text and "confirme na tela da V2" in text
 
 
 @pytest.mark.anyio
