@@ -97,8 +97,8 @@ tools = ["financas_pending_review", "financas_confirm_capture", "financas_discar
     ("erro_v2:CARD_LIMIT_EXCEEDED", "erro da V2: limite do cartão excedido"),
     ("erro_v2:", "erro da V2"),
     ("motivo_novo", "motivo_novo"),
-    ("copias_divergentes", "a mesma compra chegou com dados diferentes"),
-    ("valor_em_reais_ausente", "compra em outra moeda, sem o valor em reais"),
+    ("copias_divergentes", "a mesma compra chegou com dados diferentes: confira valor, data e fatura no banco; se algo não bater, confirme na tela da V2, não pelo chat"),
+    ("valor_em_reais_ausente", "lançamento em outra moeda, sem o valor em reais (pode ser compra ou estorno)"),
     ("linha\nquebrada", "linha quebrada"),
     (None, "-"),
 ])
@@ -123,10 +123,10 @@ def _pending_line(amount, reason, merchant="Loja Fictícia"):
 
 
 @pytest.mark.parametrize("amount, reason, value, motive", [
-    (None, "valor_em_reais_ausente", "sem valor em reais", "compra em outra moeda, sem o valor em reais"),
-    (None, "copias_divergentes", "valor a conferir", "a mesma compra chegou com dados diferentes"),
-    (45.9, "valor_em_reais_ausente", "R$ 45,90", "compra em outra moeda, sem o valor em reais"),
-    (45.9, "copias_divergentes", "R$ 45,90", "a mesma compra chegou com dados diferentes"),
+    (None, "valor_em_reais_ausente", "sem valor em reais", "lançamento em outra moeda, sem o valor em reais (pode ser compra ou estorno)"),
+    (None, "copias_divergentes", "valor a conferir", "a mesma compra chegou com dados diferentes: confira valor, data e fatura no banco; se algo não bater, confirme na tela da V2, não pelo chat"),
+    (45.9, "valor_em_reais_ausente", "R$ 45,90", "lançamento em outra moeda, sem o valor em reais (pode ser compra ou estorno)"),
+    (45.9, "copias_divergentes", "R$ 45,90", "a mesma compra chegou com dados diferentes: confira valor, data e fatura no banco; se algo não bater, confirme na tela da V2, não pelo chat"),
 ])
 def test_foreign_currency_and_divergent_copies_show_their_own_value_text(amount, reason, value, motive):
     line = _pending_line(amount, reason)
@@ -160,9 +160,20 @@ def test_new_reasons_keep_bank_text_untrusted_and_on_one_line():
 
 def test_refused_confirm_without_value_points_to_the_v2_screen_and_discard():
     message = review_api.error_message(400, {"error": "captura_sem_valor_ou_nome"})
-    assert "tela da V2" in message
-    assert "valor exato em reais que o banco mostra" in message
-    assert "pelo chat só dá para descartar" in message
+    assert message == review_api.ERROR_CODES["captura_sem_valor_ou_nome"]
+    assert "confirme na tela da V2 com o valor exato em reais que o banco mostra" in message
+    assert "sem somar IOF cobrado em separado" in message
+    assert "Troque o número que já aparecer na tela" in message
+    assert "Não descarte só por causa desta recusa" in message
+    assert "o descarte deixa o lançamento fora das contas" in message
+    assert "só dá para descartar" not in message
+
+
+def test_reason_texts_say_foreign_currency_may_be_a_refund_and_divergent_copies_go_to_v2():
+    assert "pode ser compra ou estorno" in review_api.reason_text("valor_em_reais_ausente")
+    divergent = review_api.reason_text("copias_divergentes")
+    assert "confira valor, data e fatura no banco" in divergent
+    assert "confirme na tela da V2, não pelo chat" in divergent
 
 
 def test_pending_text_marks_bank_fields_as_untrusted_and_keeps_one_line_per_capture():

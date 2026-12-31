@@ -56,11 +56,14 @@ REASONS = {
     "lancamento_ja_registrado": "já existe lançamento igual",
     "duplicata_na_fila": "parece duplicada na fila",
     "destino_ambiguo": "combina com mais de um cartão ou conta",
-    "copias_divergentes": "a mesma compra chegou com dados diferentes",
-    "valor_em_reais_ausente": "compra em outra moeda, sem o valor em reais",
+    "copias_divergentes": "a mesma compra chegou com dados diferentes: confira valor, data e fatura "
+                          "no banco; se algo não bater, confirme na tela da V2, não pelo chat",
+    "valor_em_reais_ausente": "lançamento em outra moeda, sem o valor em reais (pode ser compra ou estorno)",
 }
-# With these reasons the bridge sends `amount: null` on purpose: the number is not
-# known to be in reais. Any other null or bad amount stays "valor ilegível".
+# These reasons have their own text for a null amount, which the bridge sends when the
+# number is not known to be in reais. Other reasons can also come with a null amount
+# (erro_v2:confirmacao_sem_resposta, for one); a null or bad amount with any other
+# reason stays "valor ilegível".
 NULL_AMOUNT_TEXT = {
     "valor_em_reais_ausente": "sem valor em reais",
     "copias_divergentes": "valor a conferir",
@@ -111,9 +114,12 @@ ERROR_CODES = {
                         "ou receita (type income).",
     "categoria_obrigatoria": "A ponte precisa da categoria: informe categoryName.",
     "cartao_sem_mapa": "O cartão desta captura não está mapeado na ponte. Confirme na V2.",
-    "captura_sem_valor_ou_nome": "A captura não tem valor ou nome que a ponte possa confirmar. "
-                                 "Confirme na tela da V2, digitando o valor exato em reais que o "
-                                 "banco mostra; pelo chat só dá para descartar.",
+    "captura_sem_valor_ou_nome": "A captura não tem valor ou nome que a ponte possa confirmar. Se o "
+                                 "lançamento é real, confirme na tela da V2 com o valor exato em reais "
+                                 "que o banco mostra, sem somar IOF cobrado em separado. Troque o "
+                                 "número que já aparecer na tela, complete o nome se faltar e confira "
+                                 "a data, a fatura e se é estorno. Não descarte só por causa desta "
+                                 "recusa: o descarte deixa o lançamento fora das contas.",
     "data_da_compra_invalida": "A ponte recusou a data da compra: purchaseDate deve estar no formato "
                                "AAAA-MM-DD, não pode ser futura nem anterior ao início da sincronização.",
     "captura_nao_pendente": MSG_CONFLICT,
