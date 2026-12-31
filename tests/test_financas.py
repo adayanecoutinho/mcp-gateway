@@ -71,8 +71,9 @@ tools = ["financas_pending_review", "financas_confirm_capture", "financas_discar
 
 DATE_ALREADY_RECORDED = (
     "Nada foi confirmado: a captura continua pendente. A ponte já tem a data desta compra, e a data "
-    "enviada é diferente. Confira a data no banco. Se a data da lista estiver certa, confirme sem "
-    "purchaseDate, com novo sim da dona; se estiver errada, confirme na tela da V2 com a data certa."
+    "enviada é diferente. Confira data, valor e fatura no banco. Se tudo bater com a lista e a V2, "
+    "confirme sem purchaseDate, com novo sim da dona; se algo não bater, confirme na tela da V2 com os "
+    "dados certos."
 )
 CONFLICT_UNKNOWN = "A ponte recusou por conflito. Confira na lista se a captura continua pendente."
 
@@ -90,7 +91,8 @@ CONFLICT_UNKNOWN = "A ponte recusou por conflito. Confira na lista se a captura 
     ("pronta_para_confirmar", "pronta para confirmar"),
     ("dados_incompletos",
      ("a ponte não tem certeza de algum dado (data, estorno, valor em reais) ou a captura voltou "
-      "para a fila e ainda não foi conferida com o banco: confira valor, data e fatura no banco")),
+      "para a fila e ainda não foi conferida com o banco: confira valor, data e fatura no banco; se "
+      "algo não bater, confirme na tela da V2, não pelo chat")),
     ("reembolso_ou_recebimento", "parece reembolso ou dinheiro recebido"),
     ("parcelamento", "compra parcelada"),
     ("lancamento_ja_registrado", "já existe lançamento igual"),
@@ -373,7 +375,8 @@ def test_the_four_new_texts_are_exact():
     assert review_api.error_message(409, {"error": "data_ja_registrada"}) == DATE_ALREADY_RECORDED
     assert review_api.reason_text("dados_incompletos") == (
         "a ponte não tem certeza de algum dado (data, estorno, valor em reais) ou a captura voltou "
-        "para a fila e ainda não foi conferida com o banco: confira valor, data e fatura no banco")
+        "para a fila e ainda não foi conferida com o banco: confira valor, data e fatura no banco; se "
+        "algo não bater, confirme na tela da V2, não pelo chat")
     assert review_api.NULL_AMOUNT_TEXT.get("dados_incompletos") == "valor em reais não comprovado"
     assert review_api.error_message(409, {"error": "codigo_novo"}) == CONFLICT_UNKNOWN
 
